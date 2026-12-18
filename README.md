@@ -17,10 +17,12 @@ See [`docs/architecture.md`](docs/architecture.md) for the full system blueprint
 ## Project Phases
 - [x] **Phase 0:** Architecture & process alignment
 - [x] **Phase 1:** Strategy formalization (visual `.mp4` frame audit + targeted Colab Whisper Q&A cleanup + frozen `docs/strategy_spec.md` v1.0)
-- [x] **Phase 2:** Structural engine, realistic bid/ask backtester, zero-lookahead tests & Colab visual parity notebook (`02_data_and_visual_parity.ipynb` — awaiting Colab visual parity audit)
-- [ ] **Phase 3:** Quant fundamentals feature engineering & Walk-Forward ML training on Google Colab
+- [x] **Phase 2:** Structural engine, realistic bid/ask backtester, zero-lookahead tests & visual parity audit (`1,062` 3-yr trades verified)
+- [x] **Phase 3:** Quant fundamentals feature engineering & Purged Walk-Forward ML training on Google Colab (`03_features_and_walkforward_ml.ipynb`, `04_stress_test_and_export.ipynb` — ready to run on Colab GPU)
 - [ ] **Phase 4:** MT5 Demo forward-test (minimum 2-week validation gate before live capital)
 
 ## One-Click Colab Notebooks
 - **Notebook 01 (Phase 1 Whisper Q&A Cleanup):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/01_whisper_qa_cleanup.ipynb)
 - **Notebook 02 (Phase 2 Data Ingest & Visual Parity):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/02_data_and_visual_parity.ipynb)
+- **Notebook 03 (Phase 3 Quant Features & Purged Walk-Forward ML):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/03_features_and_walkforward_ml.ipynb)
+- **Notebook 04 (Phase 3 Stress Test, Monte Carlo & Export):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/04_stress_test_and_export.ipynb)
