@@ -17,6 +17,10 @@ See [`docs/architecture.md`](docs/architecture.md) for the full system blueprint
 ## Project Phases
 - [x] **Phase 0:** Architecture & process alignment
 - [x] **Phase 1:** Strategy formalization (visual `.mp4` frame audit + targeted Colab Whisper Q&A cleanup + frozen `docs/strategy_spec.md` v1.0)
-- [ ] **Phase 2:** Structural engine, realistic bid/ask backtester & visual parity verification
+- [x] **Phase 2:** Structural engine, realistic bid/ask backtester, zero-lookahead tests & Colab visual parity notebook (`02_data_and_visual_parity.ipynb` — awaiting Colab visual parity audit)
 - [ ] **Phase 3:** Quant fundamentals feature engineering & Walk-Forward ML training on Google Colab
 - [ ] **Phase 4:** MT5 Demo forward-test (minimum 2-week validation gate before live capital)
+
+## One-Click Colab Notebooks
+- **Notebook 01 (Phase 1 Whisper Q&A Cleanup):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/01_whisper_qa_cleanup.ipynb)
+- **Notebook 02 (Phase 2 Data Ingest & Visual Parity):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/02_data_and_visual_parity.ipynb)
