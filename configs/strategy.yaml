@@ -1,0 +1,72 @@
+# ==============================================================================
+# Tony Iyke SMC Strategy Parameters (v1.0 — Frozen after Visual + Whisper Audit)
+# ==============================================================================
+# Values marked [TUNE] are candidate parameters calibrated via Purged Walk-Forward
+# CV on Google Colab in Phase 3 (never hand-overfitted on out-of-sample test data).
+
+timeframes:
+  htf_bias: ["4H", "1D"]                      # Strictly 4H and 1D per Class 4
+  ltf_execution: ["15m", "30m", "45m", "1H"]  # Volatility-adaptive LTFs; 3m explicitly excluded
+  default_ltf: "15m"
+  volatility_ltf_map:
+    high_atr_percentile: 0.70                 # >= 70th pct rolling ATR -> prefer 15m / 30m
+    low_atr_percentile: 0.30                  # <= 30th pct rolling ATR -> prefer 45m / 1H
+
+structure:
+  level_anchor: "wick_tip"                    # Visually verified (c1_01..c4_07): MSS/DBOS/TL anchored on regular wick tips
+  swing_left_bars: 2                          # [TUNE] Pivot lookback
+  swing_right_bars: 2                         # [TUNE] Zero-lookahead confirmation bar = i + swing_right_bars
+  allow_internal_reversal_mss: true           # Visually verified (c1_01, c1_05, cb_02b): internal reversal LH/HL valid at HTF zone
+  require_body_close_for_mss: true            # Candle body close beyond wick-tip level confirms MSS
+  require_body_close_for_dbos: true           # Single BOS ignored; must break & close beyond >= 2 zones
+  allow_equal_extreme_mss: true               # Class 1 Q&A: equal high/low failure swing counts as valid MSS
+  exclude_news_manipulation_wicks: true       # Visually verified (c3_01 Jul 16, c4_07 Jun 18): exclude uncompleted spike wicks
+  news_wick_atr_threshold: 2.5                # [TUNE] Upper/lower wick > k * ATR(14) without structural follow-through
+
+inducement:
+  level_anchor: "wick_tip"                    # Visually verified (c1_05, c1_07, c2_03, c2_06)
+  must_form_after_break_close: true           # Strictly after MSS/DBOS body close
+  allow_single_candle_inducement: true        # Visually verified (c2_03 XAUUSD 15m, cb_02b GBPJPY 15m); color-agnostic
+  require_continuation_break: true            # Continuation breaks pre-pullback extreme (80-95% rule)
+  allow_multi_leg_sweep_before_tap: true      # Visually verified (c1_06): IDM may be swept on an earlier leg before POI tap
+
+poi:
+  # Class 1, 2 & Q&A (q02, q10): Order Block (2-candle OR 3-candle engulfing, or extreme Doji)
+  ob_require_engulfing: true
+  ob_allow_three_candle_engulfing: true       # Verified q10: bar t+2 engulfing both t and t+1 is valid
+  ob_allow_doji_at_extreme: true              # Visually verified (c1_08 BTCUSD 2H) & q02
+  ob_doji_body_to_range_max: 0.12             # [TUNE] Candle treated as Doji if body <= 12% of total range
+  ob_doji_entry_mode: "body_midpoint"         # Verified q02: enter at midpoint of Doji body, SL beyond opposite wick
+  ob_entry_rule: "wick_if_short_else_body"    # Class 1 & q02: check ONLY entry-facing wick vs body
+  ob_long_wick_ratio_threshold: 1.0           # [TUNE]
+  # Class 2, 4 & Bonus (q12): Breaker Block marked & mitigated strictly on CANDLE BODY of its native TF
+  bb_marking_mode: "body_only"                # Visually verified (c2_01..c2_07, cb_02b, cb_03)
+  bb_mitigation_mode: "body_only"             # Class 4 01:54:00: wick-only touch outside body does NOT mitigate BB
+  native_tf_mitigation_only: true             # Verified q12: unmitigated 1H BB stays valid even if 15m BBs mitigated
+  merge_same_level_pois_atr_tol: 0.25         # [TUNE] Merge co-located BB/OB zones within 0.25 ATR
+  # The 4 Rules of Picking a POI (Class 2)
+  disqualify_pois_before_inducement: true     # Visually verified (c2_02): POIs on wrong side of IDM disqualified
+  disqualify_mitigated_during_idm: true       # Pre-break touches ignored; post-break mitigation disqualifies POI
+  selection_rule: "closest_unmitigated_to_idm"
+  exclude_fvgs: true                          # Explicitly excluded by Tony Iyke (Class 4)
+  exclude_candlestick_confirmations: true     # No pin-bar / rejection-candle confirmation required
+
+exits:
+  # Visually verified (c1_05, c2_04, c2_06, c2_07, cb_03): SL sits tightly at POI distal edge + small buffer
+  sl_anchor: "poi_distal_edge"                # NOT full HTF swing extreme; covers OB or last 2 BB candles
+  sl_ob_lookback_candles: 1
+  sl_bb_lookback_candles: 2
+  sl_buffer_atr_mult: 0.15                    # [TUNE] Spread + volatility protective buffer beyond distal edge
+  # TP targeting: Intraday nearest Draw-on-Liquidity (default) vs HTF cycle target
+  tp_mode: "nearest_dol"                      # "nearest_dol" (intraday) | "htf_cycle" (swing)
+  tp_liquidity_types:
+    - "trendline_liquidity"                   # ~80% of setups: target origin/base of TLL
+    - "ranging_liquidity"                     # Opposite range boundary (BSL/SSL), nowhere further
+    - "equal_highs_lows"                      # Sweep of EQH/EQL horizontal level
+    - "last_extreme_before_poi"               # Swing high/low immediately prior to POI pullback
+  forbid_countertrend_inside_liquidity: true  # Class 3: ignore opposing internal POIs until DOL is cleared
+
+ml_filter:
+  enabled: false                              # False in Phase 2 (Rules-Only baseline); True in Phase 3+
+  model_path: ""                              # Versioned exported model bundle from Colab
+  min_probability_threshold: 0.55             # [TUNE] Calibrated strictly out-of-sample on Colab

@@ -1,0 +1,40 @@
+# ==============================================================================
+# Risk Management Guardrails (Easy-to-Edit Hard Limits)
+# ==============================================================================
+# These limits are enforced deterministically in code BEFORE any order is placed.
+# The ML model can NEVER override or relax these caps.
+# Edit any value here and restart the bot — no Python code edits required.
+
+risk:
+  # Percent of current account equity risked per trade (sized from Entry-to-SL distance)
+  risk_per_trade_pct: 0.75        # Suggested range: 0.5 - 1.0 (e.g., 0.5 for prop firms)
+
+  # Hard loss kill-switches (bot stops opening new trades automatically if hit)
+  max_daily_loss_pct: 3.0         # Resets at daily broker rollover (UTC)
+  max_weekly_loss_pct: 6.0
+  max_total_drawdown_pct: 9.0     # Measured from high-water mark equity
+
+  # Concurrent exposure & stacking rules
+  max_open_trades_total: 3
+  max_open_trades_per_symbol: 1   # Set >1 only if allow_risk_free_stacking is true
+  allow_risk_free_stacking: true  # Matches Tony Iyke stacking ONLY after earlier trade SL >= BE
+  max_total_open_risk_pct: 2.0    # Sum of open risk across all active positions
+  max_correlated_usd_trades: 2    # Limits simultaneous correlated XAUUSD + GBPUSD exposure
+
+  # Trade quality & execution hygiene
+  min_risk_reward_ratio: 2.0      # Minimum TP/SL multiple required after spread
+  max_spread_to_sl_ratio: 0.15    # Reject trade if live spread exceeds 15% of SL distance
+
+  # Spread / rollover blackout window (matches Tony Iyke's "no spread hour" rule)
+  rollover_blackout:
+    enabled: true
+    timezone: "UTC"
+    start_hhmm: "21:45"           # 15 min before NY 5pm EST rollover
+    end_hhmm: "23:15"             # 1h15 after rollover until spreads normalize
+    block_weekend_gap_minutes: 60 # Avoid first 60m after Sunday market open
+
+  # Optional breakeven management (disabled by default until backtested in Phase 2/3)
+  breakeven:
+    enabled: false
+    trigger_r_multiple: 2.0       # Move SL to entry + small buffer once price hits +2R
+    lock_in_r: 0.1

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tony-iyke-bot"
+version = "0.1.0"
+description = "Hybrid deterministic SMC + Colab-trained ML trading bot implementing the Tony Iyke Forex & Gold strategy."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyyaml>=6.0",
+    "pydantic>=2.6",
+    "scipy>=1.12",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.3",
+    "matplotlib>=3.8",
+    "mplfinance>=0.12.10b0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+colab = [
+    "xgboost>=2.0",
+    "shap>=0.45",
+    "optuna>=3.6",
+    "pyarrow>=15.0",
+    "openai-whisper>=20231117",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
