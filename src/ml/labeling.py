@@ -212,16 +212,15 @@ def build_multi_tf_training_dataset(
     instruments: dict[str, InstrumentConfig],
     strat_cfg: StrategyConfig,
     risk_cfg: RiskConfig,
-    ltf_timeframes: tuple[str, ...] = ("15m", "30m", "45m", "1H"),
+    ltf_timeframes: tuple[str, ...] = ("30m", "45m", "1H", "2H"),
     include_sequence_tensors: bool = False,
     window_bars: int = 32,
 ) -> tuple[pd.DataFrame, Optional[np.ndarray]]:
-    """Generate the complete multi-symbol, multi-timeframe (15m/30m/45m/1H) ML dataset.
+    """Generate the complete multi-symbol, multi-timeframe ML dataset.
 
-    Returns:
-        dataset_df: Filled labeled setups with all causal features + outcome labels + timestamps,
-                    sorted strictly chronologically by `entry_time` (for Purged Walk-Forward CV).
-        seq_tensors: Optional `(N, 5, window_bars)` float32 tensor aligned with `dataset_df` rows.
+    HTF pairing strictly honors Class 4 (4H & 1D only):
+      - 15m, 30m, 45m, 1H -> 4H HTF bias
+      - 2H                -> 1D HTF bias (keeps >= 4x HTF-to-LTF separation)
     """
     engine = TonyIykeEngine(strat_cfg)
     frames: list[pd.DataFrame] = []
@@ -234,12 +233,16 @@ def build_multi_tf_training_dataset(
 
         for tf in ltf_timeframes:
             ltf_df = resample_ohlcv(m15_df, tf, base_tf="15m")
+            use_d1 = tf in {"2H", "3H"}
+            htf_for_bias = htf_1d if use_d1 else htf_4h
+            htf_tf_name = "1D" if use_d1 else "4H"
+
             setups = engine.generate_setups(
                 ltf_df=ltf_df,
-                htf_df=htf_4h,
+                htf_df=htf_for_bias,
                 symbol=sym,
                 ltf_timeframe=tf,
-                htf_timeframe="4H",
+                htf_timeframe=htf_tf_name,
                 require_htf_bias=True,
             )
             if not setups:

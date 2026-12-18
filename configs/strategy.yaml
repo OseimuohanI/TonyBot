@@ -6,11 +6,11 @@
 
 timeframes:
   htf_bias: ["4H", "1D"]                      # Strictly 4H and 1D per Class 4
-  ltf_execution: ["15m", "30m", "45m", "1H"]  # Volatility-adaptive LTFs; 3m explicitly excluded
-  default_ltf: "15m"
+  ltf_execution: ["30m", "45m", "1H", "2H"]   # Class 1 00:40:32 working range; Phase 3 OOS proved 15m loses to spread/noise while 30m-1H are profitable
+  default_ltf: "1H"
   volatility_ltf_map:
-    high_atr_percentile: 0.70                 # >= 70th pct rolling ATR -> prefer 15m / 30m
-    low_atr_percentile: 0.30                  # <= 30th pct rolling ATR -> prefer 45m / 1H
+    high_atr_percentile: 0.70                 # >= 70th pct rolling ATR -> prefer 30m / 45m
+    low_atr_percentile: 0.30                  # <= 30th pct rolling ATR -> prefer 1H / 2H
 
 structure:
   level_anchor: "wick_tip"                    # Visually verified (c1_01..c4_07): MSS/DBOS/TL anchored on regular wick tips

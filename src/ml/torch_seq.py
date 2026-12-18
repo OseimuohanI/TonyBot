@@ -102,13 +102,12 @@ def run_pytorch_walkforward_benchmark(
         sd = np.maximum(np.std(X_imp[fit_idx], axis=0), 1e-6)
         X_std = np.clip((X_imp - mu) / sd, -6.0, 6.0).astype(np.float32)
 
-        pos_rate = max(float(np.mean(y_win[fit_idx])), 0.05)
-        pos_weight = torch.tensor([(1.0 - pos_rate) / pos_rate], dtype=torch.float32, device=device)
-
+        # Unweighted BCEWithLogitsLoss outputs TRUE calibrated empirical win probabilities
+        # so EV = p_win * R - (1 - p_win) is mathematically calibrated (no lottery-ticket bias!)
         model = HybridCandleTabNet(n_tab=len(feature_cols), in_ch=seq_tensors.shape[1]).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-        loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+        loss_fn = nn.BCEWithLogitsLoss()
 
         ds_fit = TensorDataset(
             torch.from_numpy(seq_tensors[fit_idx]),

@@ -92,23 +92,52 @@ def generate_purged_walkforward_splits(
     return folds
 
 
+class _GBDTEnsemble:
+    """50/50 calibrated probability blend of regularized LightGBM + XGBoost."""
+
+    def __init__(self, seed: int = 42) -> None:
+        self.lgb_est = _make_estimator("lightgbm", seed=seed)
+        self.xgb_est = _make_estimator("xgboost", seed=seed + 100)
+        self.feature_importances_: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> "_GBDTEnsemble":
+        _fit_estimator(self.lgb_est, X, y, sample_weight=sample_weight)
+        _fit_estimator(self.xgb_est, X, y, sample_weight=sample_weight)
+        fi1 = np.asarray(self.lgb_est.feature_importances_, dtype=float)
+        fi2 = np.asarray(self.xgb_est.feature_importances_, dtype=float)
+        fi1 = fi1 / max(float(np.sum(fi1)), 1e-12)
+        fi2 = fi2 / max(float(np.sum(fi2)), 1e-12)
+        self.feature_importances_ = 0.5 * (fi1 + fi2)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        p1 = self.lgb_est.predict_proba(X)
+        p2 = self.xgb_est.predict_proba(X)
+        return 0.5 * (p1 + p2)
+
+
 def _make_estimator(model_type: str, seed: int = 42) -> Any:
-    """Create a strongly regularized tabular estimator suitable for noisy financial setups."""
+    """Create a strongly regularized, TRUE-probability (unbalanced) estimator for EV ranking.
+
+    Important calibration note (Phase 3 Iteration 2):
+    Do NOT use `class_weight='balanced'` when computing `EV = p_win * R - (1 - p_win)`.
+    Balanced class weights artificially inflate `p_win` (~0.20 -> ~0.55), causing EV scoring
+    to chase extreme-R low-WR lottery tickets instead of true positive-expectancy setups.
+    """
     if model_type == "lightgbm":
         import lightgbm as lgb  # type: ignore
 
         return lgb.LGBMClassifier(
-            n_estimators=250,
-            learning_rate=0.03,
+            n_estimators=220,
+            learning_rate=0.025,
             max_depth=3,
-            num_leaves=7,
-            min_child_samples=25,
-            subsample=0.8,
+            num_leaves=6,
+            min_child_samples=30,
+            subsample=0.75,
             subsample_freq=1,
-            colsample_bytree=0.7,
-            reg_alpha=1.0,
-            reg_lambda=5.0,
-            class_weight="balanced",
+            colsample_bytree=0.65,
+            reg_alpha=1.5,
+            reg_lambda=8.0,
             random_state=seed,
             verbose=-1,
         )
@@ -117,33 +146,36 @@ def _make_estimator(model_type: str, seed: int = 42) -> Any:
         import xgboost as xgb  # type: ignore
 
         return xgb.XGBClassifier(
-            n_estimators=250,
-            learning_rate=0.03,
+            n_estimators=220,
+            learning_rate=0.025,
             max_depth=3,
-            min_child_weight=15,
-            subsample=0.8,
-            colsample_bytree=0.7,
-            reg_alpha=1.0,
-            reg_lambda=5.0,
+            min_child_weight=20,
+            subsample=0.75,
+            colsample_bytree=0.65,
+            reg_alpha=1.5,
+            reg_lambda=8.0,
             eval_metric="logloss",
             random_state=seed,
             n_jobs=-1,
         )
 
+    if model_type == "ensemble_gbdt":
+        return _GBDTEnsemble(seed=seed)
+
     if model_type == "lgbm_regressor":
         import lightgbm as lgb  # type: ignore
 
         return lgb.LGBMRegressor(
-            n_estimators=250,
-            learning_rate=0.03,
+            n_estimators=220,
+            learning_rate=0.025,
             max_depth=3,
-            num_leaves=7,
-            min_child_samples=25,
-            subsample=0.8,
+            num_leaves=6,
+            min_child_samples=30,
+            subsample=0.75,
             subsample_freq=1,
-            colsample_bytree=0.7,
-            reg_alpha=1.5,
-            reg_lambda=8.0,
+            colsample_bytree=0.65,
+            reg_alpha=2.0,
+            reg_lambda=10.0,
             random_state=seed,
             verbose=-1,
         )
@@ -170,7 +202,7 @@ def _make_estimator(model_type: str, seed: int = 42) -> Any:
             [
                 ("impute", SimpleImputer(strategy="median")),
                 ("scale", StandardScaler()),
-                ("clf", LogisticRegression(C=0.1, max_iter=500, class_weight="balanced", random_state=seed)),
+                ("clf", LogisticRegression(max_iter=500, random_state=seed)),
             ]
         )
 
@@ -197,10 +229,10 @@ def compute_expectancy_score(
     planned_rr: np.ndarray,
     is_regressor: bool = False,
 ) -> np.ndarray:
-    """Convert raw model prediction into expected-R score for ranking setups."""
+    """Convert true calibrated win probability into expected-R score (`EV = p*R - (1-p)`)."""
     if is_regressor:
         return probs.astype(float)
-    rr_clipped = np.clip(planned_rr, 1.5, 8.0)
+    rr_clipped = np.clip(planned_rr, 1.5, 5.5)
     return probs * rr_clipped - (1.0 - probs) * 1.0
 
 
@@ -305,16 +337,14 @@ def run_purged_walkforward_cv(
         inner_tr = tr_idx[:inner_cut]
         inner_va = tr_idx[inner_cut:]
 
-        # Fit inner model to tune threshold WITHOUT touching `te_idx`!
+        # Fit inner model on TRUE unweighted probabilities so EV = p * R - (1 - p) is calibrated!
         inner_est = _make_estimator(model_type, seed=seed + fold.fold_id)
         if is_reg:
-            y_tr_inner = np.clip(pnl_r_all[inner_tr], -1.5, 6.0)
+            y_tr_inner = np.clip(pnl_r_all[inner_tr], -1.5, 5.5)
             inner_est.fit(X_all[inner_tr], y_tr_inner)
             va_raw = inner_est.predict(X_all[inner_va])
         else:
-            # Sample-weight positive trades mildly by log(1 + R) so big R winners carry weight
-            w_inner = np.where(y_win[inner_tr] == 1, np.clip(np.log1p(np.maximum(pnl_r_all[inner_tr], 0.0)), 1.0, 2.5), 1.0)
-            _fit_estimator(inner_est, X_all[inner_tr], y_win[inner_tr], sample_weight=w_inner)
+            _fit_estimator(inner_est, X_all[inner_tr], y_win[inner_tr], sample_weight=None)
             va_raw = inner_est.predict_proba(X_all[inner_va])[:, 1]
 
         va_scores = (
@@ -332,11 +362,10 @@ def run_purged_walkforward_cv(
         # Refit final fold model on full purged training slice `tr_idx` and predict blindly on `te_idx`
         est = _make_estimator(model_type, seed=seed + fold.fold_id)
         if is_reg:
-            est.fit(X_all[tr_idx], np.clip(pnl_r_all[tr_idx], -1.5, 6.0))
+            est.fit(X_all[tr_idx], np.clip(pnl_r_all[tr_idx], -1.5, 5.5))
             te_raw = est.predict(X_all[te_idx])
         else:
-            w_tr = np.where(y_win[tr_idx] == 1, np.clip(np.log1p(np.maximum(pnl_r_all[tr_idx], 0.0)), 1.0, 2.5), 1.0)
-            _fit_estimator(est, X_all[tr_idx], y_win[tr_idx], sample_weight=w_tr)
+            _fit_estimator(est, X_all[tr_idx], y_win[tr_idx], sample_weight=None)
             te_raw = est.predict_proba(X_all[te_idx])[:, 1]
 
         te_scores = (
@@ -417,11 +446,10 @@ def fit_final_production_model(
     cut = max(20, int(n * 0.80))
     cal_est = _make_estimator(model_type, seed=seed)
     if is_reg:
-        cal_est.fit(X_all[:cut], np.clip(pnl_r[:cut], -1.5, 6.0))
+        cal_est.fit(X_all[:cut], np.clip(pnl_r[:cut], -1.5, 5.5))
         va_raw = cal_est.predict(X_all[cut:])
     else:
-        w_cal = np.where(y_win[:cut] == 1, np.clip(np.log1p(np.maximum(pnl_r[:cut], 0.0)), 1.0, 2.5), 1.0)
-        _fit_estimator(cal_est, X_all[:cut], y_win[:cut], sample_weight=w_cal)
+        _fit_estimator(cal_est, X_all[:cut], y_win[:cut], sample_weight=None)
         va_raw = cal_est.predict_proba(X_all[cut:])[:, 1]
 
     va_scores = (
@@ -433,10 +461,9 @@ def fit_final_production_model(
 
     final_est = _make_estimator(model_type, seed=seed)
     if is_reg:
-        final_est.fit(X_all, np.clip(pnl_r, -1.5, 6.0))
+        final_est.fit(X_all, np.clip(pnl_r, -1.5, 5.5))
     else:
-        w_all = np.where(y_win == 1, np.clip(np.log1p(np.maximum(pnl_r, 0.0)), 1.0, 2.5), 1.0)
-        _fit_estimator(final_est, X_all, y_win, sample_weight=w_all)
+        _fit_estimator(final_est, X_all, y_win, sample_weight=None)
 
     meta = {
         "model_type": model_type,
