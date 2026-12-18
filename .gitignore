@@ -6,12 +6,12 @@
 *.pem
 
 # Local staging synced manually/via plugin to Google Drive
-drive_staging/
+/drive_staging/
 
 # Large data, media, model weights, and training outputs (live in Google Drive)
-data/
-models/
-runs/
+/data/
+/models/
+/runs/
 *.mp4
 *.m4a
 *.wav
