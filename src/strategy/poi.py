@@ -169,16 +169,26 @@ def build_breaker_block(
     timeframe: str,
     cfg: StrategyConfig,
     opens: Optional[np.ndarray] = None,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
     closes: Optional[np.ndarray] = None,
     timestamps: Optional[list] = None,
 ) -> POI:
-    """Construct a Breaker Block POI strictly BODY-ONLY [min(O,C), max(O,C)] (c2_01..c2_07)."""
+    """Construct a Breaker Block POI:
+    - Entry & Mitigation zone: STRICTLY BODY-ONLY [min(O,C), max(O,C)] (c2_01..c2_07, q12).
+    - Stop Loss anchor (`distal_price`): Full wick extreme of the last 1-2 BB candles
+      (visually verified in c2_04 Gold 45m & cb_03 GBPJPY 15m so SL isn't clipped by the BB's own wick).
+    """
     o = float(opens[idx] if opens is not None else df["open"].iloc[idx])
+    h = float(highs[idx] if highs is not None else df["high"].iloc[idx])
+    l = float(lows[idx] if lows is not None else df["low"].iloc[idx])
     c = float(closes[idx] if closes is not None else df["close"].iloc[idx])
     ts = timestamps[idx] if timestamps is not None else df["timestamp"].iloc[idx]
 
     body_low = min(o, c)
     body_high = max(o, c)
+    wick_low = l
+    wick_high = h
 
     lookback = max(1, cfg.sl_bb_lookback_candles)
     start_idx = max(0, idx - (lookback - 1))
@@ -186,18 +196,22 @@ def build_breaker_block(
     cluster_body_high = body_high
     if idx > 0 and lookback >= 2:
         prev_o = float(opens[idx - 1] if opens is not None else df["open"].iloc[idx - 1])
+        prev_h = float(highs[idx - 1] if highs is not None else df["high"].iloc[idx - 1])
+        prev_l = float(lows[idx - 1] if lows is not None else df["low"].iloc[idx - 1])
         prev_c = float(closes[idx - 1] if closes is not None else df["close"].iloc[idx - 1])
         prev_bl, prev_bh = min(prev_o, prev_c), max(prev_o, prev_c)
         if prev_bh >= body_low and prev_bl <= body_high:
             cluster_body_low = min(body_low, prev_bl)
             cluster_body_high = max(body_high, prev_bh)
+            wick_low = min(wick_low, prev_l)
+            wick_high = max(wick_high, prev_h)
 
     if direction == Direction.LONG:
         entry_price = cluster_body_high
-        distal_price = cluster_body_low
+        distal_price = wick_low
     else:
         entry_price = cluster_body_low
-        distal_price = cluster_body_high
+        distal_price = wick_high
 
     return POI(
         poi_type=POIType.BREAKER_BLOCK,
@@ -260,43 +274,45 @@ def find_candidate_pois(
     if ob_found is not None:
         candidates.append(ob_found)
 
-    # 2. Breaker Blocks via O(log N) binary-search window over confirmed swings
+    # 2. Breaker Blocks: strictly scoped to the ACTUAL broken swings of THIS structural leg
+    # (Phase 2 visual audit fix: never reach 60 bars back before the earliest broken swing!)
     broken_indices = set(brk.swing_indices_broken)
     break_close = float(c_arr[brk.break_bar_idx])
-    min_bar = max(0, brk.origin_bar_idx - 60)
+    earliest_broken = min(broken_indices) if broken_indices else brk.origin_bar_idx
+    min_bar = max(0, min(earliest_broken, brk.origin_bar_idx))
 
     if swing_conf_idxs is not None:
         hi_pos = bisect_right(swing_conf_idxs, brk.break_bar_idx)
     else:
         hi_pos = len(swings)
 
-    # Walk backward from `hi_pos - 1` stopping once swings are older than `min_bar`
     for k in range(hi_pos - 1, -1, -1):
         sw = swings[k]
         if sw.confirmed_idx > brk.break_bar_idx:
             continue
         if sw.bar_idx < min_bar and sw.bar_idx not in broken_indices:
-            # Because swings are sorted by confirmed_idx (== bar_idx + R), earlier ones are older too
             if sw.confirmed_idx < min_bar:
                 break
             continue
         if sw.is_news_spike:
             continue
         is_broken_swing = sw.bar_idx in broken_indices
+        # Only include swings actually broken by this move (or intermediate opposing swings on this leg)
+        in_leg = sw.bar_idx >= earliest_broken and sw.bar_idx < brk.break_bar_idx
         if brk.direction == Direction.LONG and sw.kind == "HIGH":
-            if is_broken_swing or (brk.origin_price < sw.price < break_close):
+            if is_broken_swing or (in_leg and brk.origin_price < sw.price < break_close):
                 candidates.append(
                     build_breaker_block(
                         df, sw.bar_idx, Direction.LONG, timeframe, cfg,
-                        opens=o_arr, closes=c_arr, timestamps=timestamps,
+                        opens=o_arr, highs=h_arr, lows=l_arr, closes=c_arr, timestamps=timestamps,
                     )
                 )
         elif brk.direction == Direction.SHORT and sw.kind == "LOW":
-            if is_broken_swing or (break_close < sw.price < brk.origin_price):
+            if is_broken_swing or (in_leg and break_close < sw.price < brk.origin_price):
                 candidates.append(
                     build_breaker_block(
                         df, sw.bar_idx, Direction.SHORT, timeframe, cfg,
-                        opens=o_arr, closes=c_arr, timestamps=timestamps,
+                        opens=o_arr, highs=h_arr, lows=l_arr, closes=c_arr, timestamps=timestamps,
                     )
                 )
 

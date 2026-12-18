@@ -270,7 +270,23 @@ def select_take_profit_target(
     if risk <= 1e-12:
         return None
 
-    if cfg.tp_mode == "htf_cycle" and htf_cycle_target is not None:
+    # Check if each candidate is genuinely UNSWEPT at eval_bar_idx (Class 3 rule:
+    # never target a liquidity pool that current price already cleared!)
+    h_arr = highs if highs is not None else df["high"].to_numpy(dtype=float)
+    l_arr = lows if lows is not None else df["low"].to_numpy(dtype=float)
+    curr_close = float(df["close"].iloc[eval_bar_idx])
+    curr_high = float(h_arr[eval_bar_idx])
+    curr_low = float(l_arr[eval_bar_idx])
+
+    def _is_unswept(target_px: float, is_last_ext: bool = False) -> bool:
+        if is_last_ext:
+            # Last High/Low before POI is anchored at the running impulse extreme (always valid)
+            return target_px > entry_price if direction == Direction.LONG else target_px < entry_price
+        if direction == Direction.LONG:
+            return target_px > curr_close and target_px > curr_high * 0.9999
+        return target_px < curr_close and target_px < curr_low * 1.0001
+
+    if cfg.tp_mode == "htf_cycle" and htf_cycle_target is not None and _is_unswept(htf_cycle_target):
         reward = (htf_cycle_target - entry_price) if direction == Direction.LONG else (entry_price - htf_cycle_target)
         if reward >= min_rr_floor * risk:
             return LiquidityTarget(
@@ -287,32 +303,33 @@ def select_take_profit_target(
         tll = detect_trendline_liquidity(
             swings, direction, eval_bar_idx, entry_price, swing_conf_idxs=swing_conf_idxs
         )
-        if tll is not None:
+        if tll is not None and _is_unswept(tll.target_price):
             candidates.append(tll)
     if "ranging_liquidity" in enabled_types:
         rng = detect_ranging_liquidity(
             swings, direction, eval_bar_idx, entry_price, atr, swing_conf_idxs=swing_conf_idxs
         )
-        if rng is not None:
+        if rng is not None and _is_unswept(rng.target_price):
             candidates.append(rng)
     if "equal_highs_lows" in enabled_types:
         eq = detect_equal_extremes(
             swings, direction, eval_bar_idx, entry_price, atr, swing_conf_idxs=swing_conf_idxs
         )
-        if eq is not None:
+        if eq is not None and _is_unswept(eq.target_price):
             candidates.append(eq)
     if "last_extreme_before_poi" in enabled_types:
         last_ext = detect_last_extreme_before_poi(
             df, direction, break_bar_idx, eval_bar_idx, entry_price, highs=highs, lows=lows
         )
-        if last_ext is not None:
+        if last_ext is not None and _is_unswept(last_ext.target_price, is_last_ext=True):
             candidates.append(last_ext)
 
     viable: list[LiquidityTarget] = []
+    htf_unswept = htf_cycle_target is not None and _is_unswept(htf_cycle_target)
     for c in candidates:
         reward = (c.target_price - entry_price) if direction == Direction.LONG else (entry_price - c.target_price)
         if reward >= min_rr_floor * risk:
-            if htf_cycle_target is not None:
+            if htf_unswept and htf_cycle_target is not None:
                 htf_reward = (
                     (htf_cycle_target - entry_price)
                     if direction == Direction.LONG
@@ -331,10 +348,13 @@ def select_take_profit_target(
             viable.append(c)
 
     if viable:
-        viable.sort(key=lambda t: abs(t.target_price - entry_price))
-        return viable[0]
+        # Prefer external unswept pools (TLL/Range/EQH-EQL) over dynamic LAST_EXTREME when both exist
+        external = [t for t in viable if t.liquidity_type != LiquidityType.LAST_EXTREME]
+        pool = external if external else viable
+        pool.sort(key=lambda t: abs(t.target_price - entry_price))
+        return pool[0]
 
-    if htf_cycle_target is not None:
+    if htf_unswept and htf_cycle_target is not None:
         htf_reward = (
             (htf_cycle_target - entry_price)
             if direction == Direction.LONG

@@ -111,6 +111,7 @@ def test_breaker_block_body_only_and_four_rules_fallback() -> None:
     bb = build_breaker_block(df, 2, Direction.LONG, "15m", cfg)
     assert bb.body_low == 100.0 and bb.body_high == 101.5
     assert bb.entry_price == 101.5  # strictly body top, NOT upper wick 104.0!
+    assert bb.distal_price == 99.0  # SL anchor covers full candle wick extreme (c2_04, cb_03)!
 
     brk = StructureBreak(BreakType.MSS, Direction.LONG, 3, df["timestamp"].iloc[3], (104.0,), 0, 99.5)
     idm = Inducement(Direction.LONG, 103.5, 4, 5, df["timestamp"].iloc[4], True, True, 1.2, 105.5)

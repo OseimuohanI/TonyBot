@@ -19,7 +19,7 @@ import pandas as pd
 
 from src.config import InstrumentConfig, RiskConfig
 from src.risk.manager import OpenPosition, RiskManager
-from src.types import Direction, TradeResult, TradeSetup
+from src.types import Direction, LiquidityType, TradeResult, TradeSetup
 
 
 @dataclass
@@ -40,16 +40,28 @@ def run_bid_ask_backtest(
     slippage_pips: float = 0.3,
     max_pending_bars: int = 96,
     max_hold_bars: int = 240,
+    enforce_drawdown_halt: bool = True,
     setup_filter_fn: Optional[Callable[[TradeSetup], bool]] = None,
 ) -> BacktestOutput:
     """Simulate candidate `TradeSetup`s bar-by-bar over `ltf_df` with exact Bid/Ask rules."""
-    risk_mgr = RiskManager(risk_cfg=risk_cfg, initial_equity=initial_equity)
+    from dataclasses import replace
+
+    sim_risk_cfg = risk_cfg
+    if not enforce_drawdown_halt:
+        sim_risk_cfg = replace(
+            risk_cfg,
+            max_daily_loss_pct=100.0,
+            max_weekly_loss_pct=100.0,
+            max_total_drawdown_pct=100.0,
+        )
+    risk_mgr = RiskManager(risk_cfg=sim_risk_cfg, initial_equity=initial_equity)
     slippage_price = slippage_pips * instrument.pip_size
 
-    # Group candidate setups by exact creation bar (strictly causal arrival)
+    # Group candidate setups by exact creation bar (clone dynamic fields so repeated runs stay pure)
     arriving: dict[int, list[TradeSetup]] = {}
+    orig_tp_map: dict[str, tuple[float, float]] = {}
     for s in setups:
-        # Clone lifecycle flags so repeated runs on the same setup list stay pure
+        orig_tp_map[s.setup_id] = (s.take_profit, s.planned_rr)
         s.idm_swept = False
         s.idm_swept_bar_idx = None
         s.status = "PENDING"
@@ -179,15 +191,29 @@ def run_bid_ask_backtest(
                 _reject("expired_before_fill")
                 continue
 
-            # Check if TP already swept before entry (move missed without tapping POI)
-            if s.direction == Direction.LONG and bid_hi >= s.take_profit and not s.idm_swept:
-                s.status = "EXPIRED"
-                _reject("tp_hit_before_entry")
-                continue
-            if s.direction == Direction.SHORT and ask_lo <= s.take_profit and not s.idm_swept:
-                s.status = "EXPIRED"
-                _reject("tp_hit_before_entry")
-                continue
+            # Phase 2 visual audit fix:
+            # For LAST_EXTREME ("Last High/Low before POI trigger", Class 3 00:37:27),
+            # the impulse leg naturally pushes further BEFORE retracing to sweep IDM —
+            # dynamically track the new pre-pullback extreme instead of falsely expiring!
+            # Only expire on `tp_hit_before_entry` for FIXED external liquidity pools.
+            is_dynamic_last_ext = s.liquidity_target.liquidity_type == LiquidityType.LAST_EXTREME
+            if not s.idm_swept:
+                if is_dynamic_last_ext:
+                    if s.direction == Direction.LONG and bid_hi > s.take_profit:
+                        s.take_profit = bid_hi
+                        s.planned_rr = (s.take_profit - s.entry_price) / max(abs(s.entry_price - s.stop_loss), 1e-12)
+                    elif s.direction == Direction.SHORT and ask_lo < s.take_profit:
+                        s.take_profit = ask_lo
+                        s.planned_rr = (s.entry_price - s.take_profit) / max(abs(s.entry_price - s.stop_loss), 1e-12)
+                else:
+                    if s.direction == Direction.LONG and bid_hi >= s.take_profit:
+                        s.status = "EXPIRED"
+                        _reject("tp_hit_before_entry")
+                        continue
+                    if s.direction == Direction.SHORT and ask_lo <= s.take_profit:
+                        s.status = "EXPIRED"
+                        _reject("tp_hit_before_entry")
+                        continue
 
             # Check Inducement Sweep prerequisite (supports same-bar sweep + POI tap!)
             if not s.idm_swept:
@@ -314,6 +340,11 @@ def run_bid_ask_backtest(
                 "open_positions": len(open_positions),
             }
         )
+
+    # Restore original setup TPs so repeated simulator calls remain side-effect-free
+    for s in setups:
+        if s.setup_id in orig_tp_map:
+            s.take_profit, s.planned_rr = orig_tp_map[s.setup_id]
 
     eq_df = pd.DataFrame(equity_points)
     return BacktestOutput(
