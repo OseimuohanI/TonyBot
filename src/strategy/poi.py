@@ -1,20 +1,8 @@
-"""Order Block (OB), Breaker Block (BB), and Tony Iyke's 4-Rule POI Selection Engine.
-
-Verified directly against Classes 1, 2, 4, Bonus frames + Whisper Q&A clips (q02, q10, q12):
-- Order Block (OB): 2-candle engulfing OR 3-candle engulfing (q10) OR extreme Doji (q02).
-  Entry demarcation checks ONLY entry-facing wick vs body (small wick -> wick tip;
-  long wick -> body edge; Doji -> body midpoint).
-- Breaker Block (BB): Strictly BODY-ONLY [min(O,C), max(O,C)] for both marking & mitigation
-  on its native timeframe (q12).
-- The 4 Rules:
-  1. Map all candidate BBs + origin OB behind MSS/DBOS close.
-  2. Disqualify any POI on the wrong side of Inducement (c2_02).
-  3. Disqualify any POI mitigated AFTER the break during Inducement creation (c2_05, cb_04).
-  4. Pick the single unmitigated POI closest to Inducement.
-"""
+"""Order Block (OB), Breaker Block (BB), and Tony Iyke's 4-Rule POI Selection Engine (O(log N) fast)."""
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Optional
 
 import numpy as np
@@ -40,7 +28,6 @@ def _is_bullish_ob_at(
     max_idx: int,
     cfg: StrategyConfig,
 ) -> tuple[bool, bool, bool]:
-    """Return (is_valid, is_three_candle, is_doji) for a Bullish OB starting at bar `idx`."""
     if idx + 1 > max_idx:
         return False, False, False
 
@@ -55,13 +42,11 @@ def _is_bullish_ob_at(
     if not cfg.ob_require_engulfing:
         return True, False, doji
 
-    # Standard 2-candle bullish engulfing: candle t+1 is bullish and closes above bar t's body top
     body_top0 = max(o0, c0)
     body_bot0 = min(o0, c0)
     if c1 > o1 and c1 > body_top0 and o1 <= body_top0:
         return True, False, doji
 
-    # 3-candle engulfing exception (verified q10): bar t+2 bullish engulfs BOTH t and t+1
     if cfg.ob_allow_three_candle_engulfing and idx + 2 <= max_idx:
         o2, c2 = opens[idx + 2], closes[idx + 2]
         combined_top = max(body_top0, max(o1, c1))
@@ -80,7 +65,6 @@ def _is_bearish_ob_at(
     max_idx: int,
     cfg: StrategyConfig,
 ) -> tuple[bool, bool, bool]:
-    """Return (is_valid, is_three_candle, is_doji) for a Bearish OB starting at bar `idx`."""
     if idx + 1 > max_idx:
         return False, False, False
 
@@ -100,7 +84,6 @@ def _is_bearish_ob_at(
     if c1 < o1 and c1 < body_bot0 and o1 >= body_bot0:
         return True, False, doji
 
-    # 3-candle engulfing exception (verified q10): bar t+2 bearish engulfs BOTH t and t+1
     if cfg.ob_allow_three_candle_engulfing and idx + 2 <= max_idx:
         o2, c2 = opens[idx + 2], closes[idx + 2]
         combined_bot = min(body_bot0, min(o1, c1))
@@ -118,13 +101,18 @@ def build_order_block(
     cfg: StrategyConfig,
     is_three_candle: bool = False,
     is_doji: bool = False,
+    opens: Optional[np.ndarray] = None,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
+    closes: Optional[np.ndarray] = None,
+    timestamps: Optional[list] = None,
 ) -> POI:
     """Construct an Order Block POI using Tony Iyke's exact entry-facing wick-vs-body rule."""
-    o = float(df["open"].iloc[idx])
-    h = float(df["high"].iloc[idx])
-    l = float(df["low"].iloc[idx])
-    c = float(df["close"].iloc[idx])
-    ts = df["timestamp"].iloc[idx]
+    o = float(opens[idx] if opens is not None else df["open"].iloc[idx])
+    h = float(highs[idx] if highs is not None else df["high"].iloc[idx])
+    l = float(lows[idx] if lows is not None else df["low"].iloc[idx])
+    c = float(closes[idx] if closes is not None else df["close"].iloc[idx])
+    ts = timestamps[idx] if timestamps is not None else df["timestamp"].iloc[idx]
 
     body_low = min(o, c)
     body_high = max(o, c)
@@ -136,10 +124,8 @@ def build_order_block(
         if is_doji and cfg.ob_doji_entry_mode == "body_midpoint":
             entry_price = 0.5 * (o + c)
         elif wick_ratio <= cfg.ob_long_wick_ratio_threshold:
-            # Small wick -> enter at wick tip (prevents missed entries)
             entry_price = h
         else:
-            # Long wick -> enter at candle body top (tighter SL)
             entry_price = body_high
         distal_price = l
         zone_low = l
@@ -182,25 +168,25 @@ def build_breaker_block(
     direction: Direction,
     timeframe: str,
     cfg: StrategyConfig,
+    opens: Optional[np.ndarray] = None,
+    closes: Optional[np.ndarray] = None,
+    timestamps: Optional[list] = None,
 ) -> POI:
     """Construct a Breaker Block POI strictly BODY-ONLY [min(O,C), max(O,C)] (c2_01..c2_07)."""
-    # Use the broken swing candle and optionally include the adjacent candle of a 2-candle BB
-    o = float(df["open"].iloc[idx])
-    c = float(df["close"].iloc[idx])
-    ts = df["timestamp"].iloc[idx]
+    o = float(opens[idx] if opens is not None else df["open"].iloc[idx])
+    c = float(closes[idx] if closes is not None else df["close"].iloc[idx])
+    ts = timestamps[idx] if timestamps is not None else df["timestamp"].iloc[idx]
 
     body_low = min(o, c)
     body_high = max(o, c)
 
-    # Check if the immediately preceding candle formed a 2-candle opposing OB cluster at the broken level
     lookback = max(1, cfg.sl_bb_lookback_candles)
     start_idx = max(0, idx - (lookback - 1))
     cluster_body_low = body_low
     cluster_body_high = body_high
     if idx > 0 and lookback >= 2:
-        prev_o = float(df["open"].iloc[idx - 1])
-        prev_c = float(df["close"].iloc[idx - 1])
-        # Only widen cluster if prev candle overlaps in price with idx body (failed 2-candle OB)
+        prev_o = float(opens[idx - 1] if opens is not None else df["open"].iloc[idx - 1])
+        prev_c = float(closes[idx - 1] if closes is not None else df["close"].iloc[idx - 1])
         prev_bl, prev_bh = min(prev_o, prev_c), max(prev_o, prev_c)
         if prev_bh >= body_low and prev_bl <= body_high:
             cluster_body_low = min(body_low, prev_bl)
@@ -236,27 +222,35 @@ def find_candidate_pois(
     atr: np.ndarray,
     timeframe: str,
     cfg: StrategyConfig,
+    opens: Optional[np.ndarray] = None,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
+    closes: Optional[np.ndarray] = None,
+    timestamps: Optional[list] = None,
+    swing_conf_idxs: Optional[list[int]] = None,
 ) -> list[POI]:
-    """Rule 1: Gather all candidate POIs (Origin OB + every broken Breaker Block) behind the break."""
-    opens = df["open"].to_numpy(dtype=float)
-    highs = df["high"].to_numpy(dtype=float)
-    lows = df["low"].to_numpy(dtype=float)
-    closes = df["close"].to_numpy(dtype=float)
+    """Rule 1: Gather all candidate POIs (Origin OB + every broken Breaker Block) in O(log N)."""
+    o_arr = opens if opens is not None else df["open"].to_numpy(dtype=float)
+    h_arr = highs if highs is not None else df["high"].to_numpy(dtype=float)
+    l_arr = lows if lows is not None else df["low"].to_numpy(dtype=float)
+    c_arr = closes if closes is not None else df["close"].to_numpy(dtype=float)
 
     candidates: list[POI] = []
     start_search = max(0, brk.origin_bar_idx - 2)
-    end_search = min(brk.break_bar_idx, len(df) - 1)
+    end_search = min(brk.break_bar_idx, len(o_arr) - 1)
 
-    # 1. Locate Origin OB nearest to `brk.origin_bar_idx` moving toward `brk.break_bar_idx`
+    # 1. Origin OB
     ob_found: Optional[POI] = None
     for idx in range(start_search, end_search):
         if brk.direction == Direction.LONG:
-            ok, is_3c, is_doji = _is_bullish_ob_at(opens, highs, lows, closes, idx, end_search, cfg)
+            ok, is_3c, is_doji = _is_bullish_ob_at(o_arr, h_arr, l_arr, c_arr, idx, end_search, cfg)
         else:
-            ok, is_3c, is_doji = _is_bearish_ob_at(opens, highs, lows, closes, idx, end_search, cfg)
+            ok, is_3c, is_doji = _is_bearish_ob_at(o_arr, h_arr, l_arr, c_arr, idx, end_search, cfg)
         if ok:
-            cand = build_order_block(df, idx, brk.direction, timeframe, cfg, is_3c, is_doji)
-            # Prefer the OB closest to the true origin extreme
+            cand = build_order_block(
+                df, idx, brk.direction, timeframe, cfg, is_3c, is_doji,
+                opens=o_arr, highs=h_arr, lows=l_arr, closes=c_arr, timestamps=timestamps,
+            )
             if ob_found is None:
                 ob_found = cand
             elif brk.direction == Direction.LONG and cand.distal_price < ob_found.distal_price:
@@ -266,24 +260,46 @@ def find_candidate_pois(
     if ob_found is not None:
         candidates.append(ob_found)
 
-    # 2. Locate Breaker Blocks at every broken opposing structural swing
+    # 2. Breaker Blocks via O(log N) binary-search window over confirmed swings
     broken_indices = set(brk.swing_indices_broken)
-    # Also include any opposing swings strictly between origin_price and break close price
-    break_close = float(closes[brk.break_bar_idx])
-    for sw in swings:
-        if sw.confirmed_idx > brk.break_bar_idx or sw.is_news_spike:
+    break_close = float(c_arr[brk.break_bar_idx])
+    min_bar = max(0, brk.origin_bar_idx - 60)
+
+    if swing_conf_idxs is not None:
+        hi_pos = bisect_right(swing_conf_idxs, brk.break_bar_idx)
+    else:
+        hi_pos = len(swings)
+
+    # Walk backward from `hi_pos - 1` stopping once swings are older than `min_bar`
+    for k in range(hi_pos - 1, -1, -1):
+        sw = swings[k]
+        if sw.confirmed_idx > brk.break_bar_idx:
             continue
-        if sw.bar_idx < max(0, brk.origin_bar_idx - 60):
+        if sw.bar_idx < min_bar and sw.bar_idx not in broken_indices:
+            # Because swings are sorted by confirmed_idx (== bar_idx + R), earlier ones are older too
+            if sw.confirmed_idx < min_bar:
+                break
+            continue
+        if sw.is_news_spike:
             continue
         is_broken_swing = sw.bar_idx in broken_indices
         if brk.direction == Direction.LONG and sw.kind == "HIGH":
             if is_broken_swing or (brk.origin_price < sw.price < break_close):
-                candidates.append(build_breaker_block(df, sw.bar_idx, Direction.LONG, timeframe, cfg))
+                candidates.append(
+                    build_breaker_block(
+                        df, sw.bar_idx, Direction.LONG, timeframe, cfg,
+                        opens=o_arr, closes=c_arr, timestamps=timestamps,
+                    )
+                )
         elif brk.direction == Direction.SHORT and sw.kind == "LOW":
             if is_broken_swing or (break_close < sw.price < brk.origin_price):
-                candidates.append(build_breaker_block(df, sw.bar_idx, Direction.SHORT, timeframe, cfg))
+                candidates.append(
+                    build_breaker_block(
+                        df, sw.bar_idx, Direction.SHORT, timeframe, cfg,
+                        opens=o_arr, closes=c_arr, timestamps=timestamps,
+                    )
+                )
 
-    # Deduplicate by origin_bar_idx + poi_type
     seen: set[tuple[int, POIType]] = set()
     unique: list[POI] = []
     for p in candidates:
@@ -292,14 +308,12 @@ def find_candidate_pois(
             seen.add(key)
             unique.append(p)
 
-    # Merge co-located POIs within `merge_same_level_pois_atr_tol * ATR` (Class 2 00:35:24)
     a = max(float(atr[brk.break_bar_idx]), 1e-12)
     tol = cfg.merge_same_level_pois_atr_tol * a
     merged: list[POI] = []
     for p in sorted(unique, key=lambda x: x.entry_price, reverse=(brk.direction == Direction.LONG)):
         if merged and abs(p.entry_price - merged[-1].entry_price) <= tol:
             prev = merged[-1]
-            # Keep the more protective merged zone while favoring BB if co-located
             prev.zone_low = min(prev.zone_low, p.zone_low)
             prev.zone_high = max(prev.zone_high, p.zone_high)
             prev.body_low = min(prev.body_low, p.body_low)
@@ -322,27 +336,24 @@ def _was_mitigated_in_window(
     start_bar: int,
     end_bar: int,
     cfg: StrategyConfig,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
 ) -> tuple[bool, Optional[int]]:
-    """Check if `poi` was mitigated strictly AFTER break (`start_bar..end_bar` inclusive).
-
-    Breaker Block mitigation (Class 4 01:54:00 + q12): strictly checks penetration into
-    the BB candle BODY on its native timeframe (wick outside body does NOT mitigate).
-    """
     if start_bar > end_bar:
         return False, None
-    highs = df["high"].to_numpy(dtype=float)
-    lows = df["low"].to_numpy(dtype=float)
+    h_arr = highs if highs is not None else df["high"].to_numpy(dtype=float)
+    l_arr = lows if lows is not None else df["low"].to_numpy(dtype=float)
 
     for b in range(start_bar, end_bar + 1):
         if poi.poi_type == POIType.BREAKER_BLOCK and cfg.bb_mitigation_mode == "body_only":
-            if poi.direction == Direction.LONG and lows[b] <= poi.body_high:
+            if poi.direction == Direction.LONG and l_arr[b] <= poi.body_high:
                 return True, b
-            if poi.direction == Direction.SHORT and highs[b] >= poi.body_low:
+            if poi.direction == Direction.SHORT and h_arr[b] >= poi.body_low:
                 return True, b
         else:
-            if poi.direction == Direction.LONG and lows[b] <= poi.entry_price:
+            if poi.direction == Direction.LONG and l_arr[b] <= poi.entry_price:
                 return True, b
-            if poi.direction == Direction.SHORT and highs[b] >= poi.entry_price:
+            if poi.direction == Direction.SHORT and h_arr[b] >= poi.entry_price:
                 return True, b
     return False, None
 
@@ -353,11 +364,10 @@ def apply_four_rules_poi_selection(
     brk: StructureBreak,
     inducement: Inducement,
     cfg: StrategyConfig,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
 ) -> tuple[Optional[POI], list[POI]]:
-    """Apply Tony Iyke's 4 Rules of Picking a POI (Class 2).
-
-    Returns (selected_poi, disqualified_or_unchosen_pois).
-    """
+    """Apply Tony Iyke's 4 Rules of Picking a POI (Class 2)."""
     eligible: list[POI] = []
     disqualified: list[POI] = []
 
@@ -365,7 +375,6 @@ def apply_four_rules_poi_selection(
     mit_end = inducement.confirmed_bar_idx
 
     for poi in candidates:
-        # Rule 2 (c2_02): POI must sit strictly BEYOND Inducement
         if cfg.disqualify_pois_before_inducement:
             if brk.direction == Direction.LONG and poi.entry_price >= inducement.level:
                 poi.disqualified_reason = "above_or_at_inducement"
@@ -376,9 +385,10 @@ def apply_four_rules_poi_selection(
                 disqualified.append(poi)
                 continue
 
-        # Rule 3 (c2_05, cb_04): Disqualify POIs mitigated post-break during Inducement formation
         if cfg.disqualify_mitigated_during_idm:
-            was_mit, mit_idx = _was_mitigated_in_window(df, poi, mit_start, mit_end, cfg)
+            was_mit, mit_idx = _was_mitigated_in_window(
+                df, poi, mit_start, mit_end, cfg, highs=highs, lows=lows
+            )
             if was_mit:
                 poi.mitigated_after_break = True
                 poi.mitigated_bar_idx = mit_idx
@@ -391,7 +401,6 @@ def apply_four_rules_poi_selection(
     if not eligible:
         return None, disqualified
 
-    # Rule 4: Select the single unmitigated POI CLOSEST to Inducement
     eligible.sort(key=lambda p: abs(inducement.level - p.entry_price))
     selected = eligible[0]
     for other in eligible[1:]:

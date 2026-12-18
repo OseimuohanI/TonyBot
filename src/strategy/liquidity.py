@@ -1,14 +1,8 @@
-"""Class 3 Liquidity & Take-Profit (Draw on Liquidity) detectors + approach-quality metrics.
-
-Implements all 4 Tony Iyke liquidity types (verified against c3_01..c3_07):
-  1. Trendline Liquidity (TLL — ~80% of setups): targets origin/base of the opposing trendline.
-  2. Ranging Liquidity (BSL / SSL): strict opposite range boundary ("nowhere further, nowhere before").
-  3. Equal Highs / Equal Lows (EQH / EQL): horizontal sweep target.
-  4. Last High / Last Low before POI trigger: immediate pre-pullback structural extreme.
-"""
+"""Class 3 Liquidity & Take-Profit (Draw on Liquidity) detectors + approach-quality metrics (O(log N) fast)."""
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Optional
 
 import numpy as np
@@ -19,7 +13,6 @@ from src.types import Direction, LiquidityTarget, LiquidityType, SwingPoint
 
 
 def _fit_trendline_r2(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
-    """Return (slope, r2) for a 1D OLS line fit."""
     if len(xs) < 2:
         return 0.0, 0.0
     x_mean = float(np.mean(xs))
@@ -36,34 +29,46 @@ def _fit_trendline_r2(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
     return slope, float(max(0.0, min(1.0, r2)))
 
 
+def _slice_recent_swings(
+    swings: list[SwingPoint],
+    eval_bar_idx: int,
+    min_bar: int,
+    swing_conf_idxs: Optional[list[int]] = None,
+    want_kind: Optional[str] = None,
+) -> list[SwingPoint]:
+    """O(log N + k) slice of non-news swings with confirmed_idx <= eval_bar_idx and bar_idx >= min_bar."""
+    hi_pos = bisect_right(swing_conf_idxs, eval_bar_idx) if swing_conf_idxs is not None else len(swings)
+    out: list[SwingPoint] = []
+    for k in range(hi_pos - 1, -1, -1):
+        s = swings[k]
+        if s.confirmed_idx > eval_bar_idx:
+            continue
+        if s.confirmed_idx < min_bar:
+            break
+        if s.bar_idx < min_bar or s.is_news_spike:
+            continue
+        if want_kind is not None and s.kind != want_kind:
+            continue
+        out.append(s)
+    out.reverse()
+    return out
+
+
 def detect_trendline_liquidity(
     swings: list[SwingPoint],
     direction: Direction,
     eval_bar_idx: int,
     entry_price: float,
     lookback_bars: int = 160,
+    swing_conf_idxs: Optional[list[int]] = None,
 ) -> Optional[LiquidityTarget]:
-    """Detect opposing Trendline Liquidity (TLL) and return its origin/base price.
-
-    - For LONG setups: look for >= 3 falling regular swing highs (LH sequence) above entry;
-      target = the origin (highest swing high where the descending TLL started).
-    - For SHORT setups: look for >= 3 rising regular swing lows (HL sequence) below entry;
-      target = the origin (lowest swing low where the ascending TLL started).
-    """
+    """Detect opposing Trendline Liquidity (TLL) and return its origin/base price."""
     min_bar = max(0, eval_bar_idx - lookback_bars)
     want_kind = "HIGH" if direction == Direction.LONG else "LOW"
-    pts = [
-        s
-        for s in swings
-        if s.confirmed_idx <= eval_bar_idx
-        and s.bar_idx >= min_bar
-        and not s.is_news_spike
-        and s.kind == want_kind
-    ]
+    pts = _slice_recent_swings(swings, eval_bar_idx, min_bar, swing_conf_idxs, want_kind=want_kind)
     if len(pts) < 3:
         return None
 
-    # Walk backward from the most recent swing to find the longest monotonic TLL chain
     chain = [pts[-1]]
     for s in reversed(pts[:-1]):
         if direction == Direction.LONG and s.price > chain[-1].price:
@@ -78,7 +83,7 @@ def detect_trendline_liquidity(
     if len(chain) < 3:
         return None
 
-    chain.reverse()  # chronological: chain[0] is the trendline origin!
+    chain.reverse()
     xs = np.array([s.bar_idx for s in chain], dtype=float)
     ys = np.array([s.price for s in chain], dtype=float)
     slope, r2 = _fit_trendline_r2(xs, ys)
@@ -111,35 +116,24 @@ def detect_ranging_liquidity(
     entry_price: float,
     atr: float,
     lookback_bars: int = 120,
+    swing_conf_idxs: Optional[list[int]] = None,
 ) -> Optional[LiquidityTarget]:
-    """Detect bounded horizontal consolidation (BSL/SSL) per Class 3 NZDCAD 4H (`c3_06`).
-
-    Requires >= 2 highs clustered within 0.55 * ATR AND >= 2 lows clustered within 0.55 * ATR.
-    Target is strictly the opposite range boundary ("nowhere further, nowhere before").
-    """
+    """Detect bounded horizontal consolidation (BSL/SSL) per Class 3 NZDCAD 4H (`c3_06`)."""
     min_bar = max(0, eval_bar_idx - lookback_bars)
-    recent = [
-        s
-        for s in swings
-        if s.confirmed_idx <= eval_bar_idx and s.bar_idx >= min_bar and not s.is_news_spike
-    ]
+    recent = _slice_recent_swings(swings, eval_bar_idx, min_bar, swing_conf_idxs)
     highs = [s for s in recent if s.kind == "HIGH"][-4:]
     lows = [s for s in recent if s.kind == "LOW"][-4:]
     if len(highs) < 2 or len(lows) < 2:
         return None
 
     tol = 0.55 * max(atr, 1e-12)
-    h_prices = [s.price for s in highs]
-    l_prices = [s.price for s in lows]
-
-    # Check if top >= 2 highs and bottom >= 2 lows form horizontal bands
-    top_h = sorted(h_prices, reverse=True)[:2]
-    bot_l = sorted(l_prices)[:2]
+    top_h = sorted((s.price for s in highs), reverse=True)[:2]
+    bot_l = sorted(s.price for s in lows)[:2]
     if (top_h[0] - top_h[1]) > tol or (bot_l[1] - bot_l[0]) > tol:
         return None
 
-    range_high = float(np.mean(top_h))
-    range_low = float(np.mean(bot_l))
+    range_high = float(0.5 * (top_h[0] + top_h[1]))
+    range_low = float(0.5 * (bot_l[0] + bot_l[1]))
     if (range_high - range_low) < 1.5 * max(atr, 1e-12):
         return None
 
@@ -175,18 +169,12 @@ def detect_equal_extremes(
     entry_price: float,
     atr: float,
     lookback_bars: int = 120,
+    swing_conf_idxs: Optional[list[int]] = None,
 ) -> Optional[LiquidityTarget]:
     """Detect Equal Highs (EQH) or Equal Lows (EQL) within 0.25 * ATR (`c3_05`)."""
     min_bar = max(0, eval_bar_idx - lookback_bars)
     want_kind = "HIGH" if direction == Direction.LONG else "LOW"
-    pts = [
-        s
-        for s in swings
-        if s.confirmed_idx <= eval_bar_idx
-        and s.bar_idx >= min_bar
-        and not s.is_news_spike
-        and s.kind == want_kind
-    ]
+    pts = _slice_recent_swings(swings, eval_bar_idx, min_bar, swing_conf_idxs, want_kind=want_kind)
     if len(pts) < 2:
         return None
 
@@ -227,12 +215,14 @@ def detect_last_extreme_before_poi(
     break_bar_idx: int,
     eval_bar_idx: int,
     entry_price: float,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
 ) -> Optional[LiquidityTarget]:
-    """Type 4 Liquidity (`c3_07`): Last High (buys) or Last Low (sells) formed before POI tap."""
     if eval_bar_idx <= break_bar_idx:
         return None
     if direction == Direction.LONG:
-        slice_h = df["high"].iloc[break_bar_idx : eval_bar_idx + 1].to_numpy(dtype=float)
+        h_arr = highs if highs is not None else df["high"].to_numpy(dtype=float)
+        slice_h = h_arr[break_bar_idx : eval_bar_idx + 1]
         off = int(np.argmax(slice_h))
         lvl = float(slice_h[off])
         if lvl > entry_price:
@@ -244,7 +234,8 @@ def detect_last_extreme_before_poi(
                 touch_count=1,
             )
     else:
-        slice_l = df["low"].iloc[break_bar_idx : eval_bar_idx + 1].to_numpy(dtype=float)
+        l_arr = lows if lows is not None else df["low"].to_numpy(dtype=float)
+        slice_l = l_arr[break_bar_idx : eval_bar_idx + 1]
         off = int(np.argmin(slice_l))
         lvl = float(slice_l[off])
         if lvl < entry_price:
@@ -270,13 +261,15 @@ def select_take_profit_target(
     atr: float,
     cfg: StrategyConfig,
     min_rr_floor: float = 1.5,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
+    swing_conf_idxs: Optional[list[int]] = None,
 ) -> Optional[LiquidityTarget]:
     """Select the Take Profit target following Tony Iyke's Class 3 & Class 4 rules."""
     risk = abs(entry_price - sl_price)
     if risk <= 1e-12:
         return None
 
-    # Swing mode: hold directly to HTF cycle target (as in GBPJPY 5-trade stacking cb_03)
     if cfg.tp_mode == "htf_cycle" and htf_cycle_target is not None:
         reward = (htf_cycle_target - entry_price) if direction == Direction.LONG else (entry_price - htf_cycle_target)
         if reward >= min_rr_floor * risk:
@@ -287,33 +280,38 @@ def select_take_profit_target(
                 anchor_bar_idx=eval_bar_idx,
             )
 
-    # Intraday nearest Draw-on-Liquidity mode (Class 3 + Class 4 01:12:10)
     candidates: list[LiquidityTarget] = []
     enabled_types = set(cfg.tp_liquidity_types)
 
     if "trendline_liquidity" in enabled_types:
-        tll = detect_trendline_liquidity(swings, direction, eval_bar_idx, entry_price)
+        tll = detect_trendline_liquidity(
+            swings, direction, eval_bar_idx, entry_price, swing_conf_idxs=swing_conf_idxs
+        )
         if tll is not None:
             candidates.append(tll)
     if "ranging_liquidity" in enabled_types:
-        rng = detect_ranging_liquidity(swings, direction, eval_bar_idx, entry_price, atr)
+        rng = detect_ranging_liquidity(
+            swings, direction, eval_bar_idx, entry_price, atr, swing_conf_idxs=swing_conf_idxs
+        )
         if rng is not None:
             candidates.append(rng)
     if "equal_highs_lows" in enabled_types:
-        eq = detect_equal_extremes(swings, direction, eval_bar_idx, entry_price, atr)
+        eq = detect_equal_extremes(
+            swings, direction, eval_bar_idx, entry_price, atr, swing_conf_idxs=swing_conf_idxs
+        )
         if eq is not None:
             candidates.append(eq)
     if "last_extreme_before_poi" in enabled_types:
-        last_ext = detect_last_extreme_before_poi(df, direction, break_bar_idx, eval_bar_idx, entry_price)
+        last_ext = detect_last_extreme_before_poi(
+            df, direction, break_bar_idx, eval_bar_idx, entry_price, highs=highs, lows=lows
+        )
         if last_ext is not None:
             candidates.append(last_ext)
 
-    # Filter to targets achieving at least `min_rr_floor`
     viable: list[LiquidityTarget] = []
     for c in candidates:
         reward = (c.target_price - entry_price) if direction == Direction.LONG else (entry_price - c.target_price)
         if reward >= min_rr_floor * risk:
-            # Cap intraday target at HTF cycle target if HTF target is nearer & still viable
             if htf_cycle_target is not None:
                 htf_reward = (
                     (htf_cycle_target - entry_price)
@@ -333,11 +331,9 @@ def select_take_profit_target(
             viable.append(c)
 
     if viable:
-        # Pick the NEAREST Draw on Liquidity (Class 3 rule)
         viable.sort(key=lambda t: abs(t.target_price - entry_price))
         return viable[0]
 
-    # Fallback to HTF cycle target if no intraday DOL satisfied min_rr_floor
     if htf_cycle_target is not None:
         htf_reward = (
             (htf_cycle_target - entry_price)
@@ -360,17 +356,19 @@ def compute_approach_impulsiveness(
     start_idx: int,
     end_idx: int,
     atr: float,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
+    closes: Optional[np.ndarray] = None,
 ) -> float:
-    """Quantify Class 3 (`q08`) impulsive-vs-trendline approach speed.
-
-    Higher values indicate a violent impulsive leg straight into the POI (lower conviction);
-    lower values indicate a multi-bar corrective staircase / trendline approach (higher conviction).
-    """
+    """Quantify Class 3 (`q08`) impulsive-vs-trendline approach speed."""
     if end_idx <= start_idx or atr <= 1e-12:
         return 0.0
+    h_arr = highs if highs is not None else df["high"].to_numpy(dtype=float)
+    l_arr = lows if lows is not None else df["low"].to_numpy(dtype=float)
+    c_arr = closes if closes is not None else df["close"].to_numpy(dtype=float)
     n_bars = max(1, end_idx - start_idx)
-    net_move = abs(float(df["close"].iloc[end_idx]) - float(df["close"].iloc[start_idx]))
-    bar_ranges = (df["high"].iloc[start_idx : end_idx + 1] - df["low"].iloc[start_idx : end_idx + 1]).to_numpy(dtype=float)
+    net_move = abs(float(c_arr[end_idx]) - float(c_arr[start_idx]))
+    bar_ranges = h_arr[start_idx : end_idx + 1] - l_arr[start_idx : end_idx + 1]
     efficiency = net_move / max(float(np.sum(bar_ranges)), 1e-12)
     speed_in_atr = (net_move / atr) / n_bars
     return float(speed_in_atr * (0.5 + efficiency))

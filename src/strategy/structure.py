@@ -1,4 +1,4 @@
-"""Causal Market Structure Shift (MSS), Double BOS, and Inducement detectors."""
+"""Causal Market Structure Shift (MSS), Double BOS, and Inducement detectors (O(N) fast)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ def detect_structure_breaks(
     lows = df["low"].to_numpy(dtype=float)
     timestamps = df["timestamp"].tolist()
 
-    # Index swings by confirmation bar so lookup inside causal loop is O(1)
     by_conf: dict[int, list[SwingPoint]] = {}
     for s in swings:
         if s.is_news_spike and cfg.exclude_news_manipulation_wicks:
@@ -45,16 +44,15 @@ def detect_structure_breaks(
     broken_high_bars: set[int] = set()
     broken_low_bars: set[int] = set()
 
-    # Running local structural trend state
     local_trend: Direction = Direction.NEUTRAL
     breaks: list[StructureBreak] = []
+    req_body = cfg.require_body_close_for_mss
 
     for i in range(n):
         if i in by_conf:
             for s in by_conf[i]:
                 if s.kind == "HIGH":
                     active_highs.append(s)
-                    # Update local bearish/bullish structure classification from confirmed sequence
                     if len(active_highs) >= 2 and len(active_lows) >= 2:
                         if active_highs[-1].price > active_highs[-2].price and active_lows[-1].price >= active_lows[-2].price:
                             local_trend = Direction.LONG
@@ -69,27 +67,23 @@ def detect_structure_breaks(
                             local_trend = Direction.LONG
 
         c = closes[i]
-        # Keep only recent unbroken swings (last 12 swings prevents stale ancient levels)
+        hi_val = c if req_body else highs[i]
+        lo_val = c if req_body else lows[i]
+
         unbroken_highs = [s for s in active_highs[-12:] if s.bar_idx not in broken_high_bars]
         unbroken_lows = [s for s in active_lows[-12:] if s.bar_idx not in broken_low_bars]
 
-        # --- Check Bullish Breaks (close above prior swing high(s)) ---
-        newly_broken_highs = [
-            s for s in unbroken_highs if (c > s.price if cfg.require_body_close_for_mss else highs[i] > s.price)
-        ]
+        # --- Bullish Breaks ---
+        newly_broken_highs = [s for s in unbroken_highs if hi_val > s.price]
         if newly_broken_highs:
             for s in newly_broken_highs:
                 broken_high_bars.add(s.bar_idx)
 
-            # Find lowest low origin since the earliest broken swing high
             earliest_ref = min(s.bar_idx for s in newly_broken_highs)
-            search_slice_lows = lows[earliest_ref : i + 1]
-            origin_offset = int(np.argmin(search_slice_lows))
+            origin_offset = int(np.argmin(lows[earliest_ref : i + 1]))
             origin_bar = earliest_ref + origin_offset
             origin_price = float(lows[origin_bar])
 
-            # Classify: MSS (reversal from bearish/downleg) vs Double BOS (>= 2 broken highs)
-            # Note: A single break during a bullish trend is a SINGLE BOS -> IGNORED!
             is_reversal_from_down = (
                 local_trend == Direction.SHORT
                 or (
@@ -127,17 +121,14 @@ def detect_structure_breaks(
                 )
                 local_trend = Direction.LONG
 
-        # --- Check Bearish Breaks (close below prior swing low(s)) ---
-        newly_broken_lows = [
-            s for s in unbroken_lows if (c < s.price if cfg.require_body_close_for_mss else lows[i] < s.price)
-        ]
+        # --- Bearish Breaks ---
+        newly_broken_lows = [s for s in unbroken_lows if lo_val < s.price]
         if newly_broken_lows:
             for s in newly_broken_lows:
                 broken_low_bars.add(s.bar_idx)
 
             earliest_ref = min(s.bar_idx for s in newly_broken_lows)
-            search_slice_highs = highs[earliest_ref : i + 1]
-            origin_offset = int(np.argmax(search_slice_highs))
+            origin_offset = int(np.argmax(highs[earliest_ref : i + 1]))
             origin_bar = earliest_ref + origin_offset
             origin_price = float(highs[origin_bar])
 
@@ -187,48 +178,57 @@ def detect_inducement_for_break(
     max_bar_idx: int,
     cfg: StrategyConfig,
     max_wait_bars: int = 32,
+    highs: Optional[np.ndarray] = None,
+    lows: Optional[np.ndarray] = None,
+    timestamps: Optional[list] = None,
 ) -> Optional[Inducement]:
-    """Causally detect the first valid post-break Inducement (single-candle OR multi-candle).
-
-    Verified against `c2_03` (XAUUSD 15m single-candle IDM), `cb_02b` (GBPJPY 15m),
-    `c1_05` (multi-candle IDM), and `q06` (80-95% continuation break rule).
+    """Causally detect the first valid post-break Inducement in O(max_wait_bars) time.
 
     Strictly causal: only reads bars in `[brk.break_bar_idx, min(max_bar_idx, brk.break_bar_idx + max_wait_bars)]`.
-    Returns the earliest confirmed Inducement, or None if not yet confirmed by `max_bar_idx`.
     """
-    end_idx = min(max_bar_idx, brk.break_bar_idx + max_wait_bars, len(df) - 1)
+    n_len = len(highs) if highs is not None else len(df)
+    end_idx = min(max_bar_idx, brk.break_bar_idx + max_wait_bars, n_len - 1)
     if end_idx <= brk.break_bar_idx + 1:
         return None
 
-    highs = df["high"].to_numpy(dtype=float)
-    lows = df["low"].to_numpy(dtype=float)
-    timestamps = df["timestamp"].tolist()
+    # Use pre-extracted arrays when supplied; otherwise slice ONLY the tiny local window!
+    if highs is None or lows is None:
+        h_arr = df["high"].to_numpy(dtype=float)
+        l_arr = df["low"].to_numpy(dtype=float)
+    else:
+        h_arr = highs
+        l_arr = lows
+
+    def _get_ts(idx: int) -> pd.Timestamp:
+        if timestamps is not None:
+            return timestamps[idx]
+        return df["timestamp"].iloc[idx]
 
     if brk.direction == Direction.LONG:
-        peak_high = float(highs[brk.break_bar_idx])
+        peak_high = float(h_arr[brk.break_bar_idx])
         in_pullback = False
         pullback_low = float("inf")
         pullback_bar = -1
         pullback_start = -1
 
         for j in range(brk.break_bar_idx + 1, end_idx + 1):
+            hj = float(h_arr[j])
+            lj = float(l_arr[j])
             if not in_pullback:
-                if highs[j] > peak_high:
-                    peak_high = float(highs[j])
-                # First pullback candle making a lower low than previous bar (color-agnostic!)
-                if lows[j] < lows[j - 1]:
+                if hj > peak_high:
+                    peak_high = hj
+                if lj < float(l_arr[j - 1]):
                     in_pullback = True
                     pullback_start = j
-                    pullback_low = float(lows[j])
+                    pullback_low = lj
                     pullback_bar = j
             else:
-                if lows[j] < pullback_low:
-                    pullback_low = float(lows[j])
+                if lj < pullback_low:
+                    pullback_low = lj
                     pullback_bar = j
-                # Continuation push above pre-pullback high confirms Inducement
-                broke_extreme = highs[j] > peak_high
+                broke_extreme = hj > peak_high
                 denom = max(peak_high - pullback_low, 1e-12)
-                push_ratio = (float(highs[j]) - pullback_low) / denom
+                push_ratio = (hj - pullback_low) / denom
                 if broke_extreme or (not cfg.require_continuation_break and push_ratio >= 0.90):
                     is_single = (j - pullback_start) <= 2
                     if is_single and not cfg.allow_single_candle_inducement:
@@ -238,36 +238,37 @@ def detect_inducement_for_break(
                         level=pullback_low,
                         pullback_bar_idx=pullback_bar,
                         confirmed_bar_idx=j,
-                        timestamp=timestamps[pullback_bar],
+                        timestamp=_get_ts(pullback_bar),
                         is_single_candle=is_single,
                         broke_prior_extreme=bool(broke_extreme),
                         push_ratio=float(push_ratio),
                         pre_pullback_extreme=peak_high,
                     )
     else:
-        trough_low = float(lows[brk.break_bar_idx])
+        trough_low = float(l_arr[brk.break_bar_idx])
         in_pullback = False
         pullback_high = float("-inf")
         pullback_bar = -1
         pullback_start = -1
 
         for j in range(brk.break_bar_idx + 1, end_idx + 1):
+            hj = float(h_arr[j])
+            lj = float(l_arr[j])
             if not in_pullback:
-                if lows[j] < trough_low:
-                    trough_low = float(lows[j])
-                # First pullback candle making a higher high than previous bar (color-agnostic!)
-                if highs[j] > highs[j - 1]:
+                if lj < trough_low:
+                    trough_low = lj
+                if hj > float(h_arr[j - 1]):
                     in_pullback = True
                     pullback_start = j
-                    pullback_high = float(highs[j])
+                    pullback_high = hj
                     pullback_bar = j
             else:
-                if highs[j] > pullback_high:
-                    pullback_high = float(highs[j])
+                if hj > pullback_high:
+                    pullback_high = hj
                     pullback_bar = j
-                broke_extreme = lows[j] < trough_low
+                broke_extreme = lj < trough_low
                 denom = max(pullback_high - trough_low, 1e-12)
-                push_ratio = (pullback_high - float(lows[j])) / denom
+                push_ratio = (pullback_high - lj) / denom
                 if broke_extreme or (not cfg.require_continuation_break and push_ratio >= 0.90):
                     is_single = (j - pullback_start) <= 2
                     if is_single and not cfg.allow_single_candle_inducement:
@@ -277,7 +278,7 @@ def detect_inducement_for_break(
                         level=pullback_high,
                         pullback_bar_idx=pullback_bar,
                         confirmed_bar_idx=j,
-                        timestamp=timestamps[pullback_bar],
+                        timestamp=_get_ts(pullback_bar),
                         is_single_candle=is_single,
                         broke_prior_extreme=bool(broke_extreme),
                         push_ratio=float(push_ratio),

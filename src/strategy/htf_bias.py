@@ -1,11 +1,4 @@
-"""Higher Timeframe (4H / 1D) Directional Bias Engine (Class 4 & June Bonus).
-
-Implements all 4 Tony Iyke HTF directional bias methods strictly causally on 4H/1D closed bars:
-  1. Uptrend (HH/HL + ascending wick trendline / OB-BB bounce) -> Target: prior HTF High
-  2. Downtrend (LH/LL + descending wick trendline / OB-BB bounce) -> Target: prior HTF Low
-  3. Ranging (Horizontal Support <-> Resistance) -> Target: opposite range boundary
-  4. Direct HTF SMC Setup (HTF MSS/DBOS + Inducement + unmitigated OB/BB)
-"""
+"""Higher Timeframe (4H / 1D) Directional Bias Engine (Class 4 & June Bonus — O(N) fast)."""
 
 from __future__ import annotations
 
@@ -25,16 +18,14 @@ def compute_htf_bias_series(
     cfg: StrategyConfig,
     htf_timeframe: str = "4H",
 ) -> list[BiasState]:
-    """Compute a strictly causal `BiasState` for every closed HTF bar `0..len(htf_df)-1`.
-
-    Bar `h` uses ONLY information available at or before bar `h`'s close.
-    """
+    """Compute a strictly causal `BiasState` for every closed HTF bar `0..len(htf_df)-1`."""
     n = len(htf_df)
     if n == 0:
         return []
 
     atr = compute_atr(htf_df, period=14)
     swings = detect_causal_swings(htf_df, atr, cfg)
+    swing_conf_idxs = [s.confirmed_idx for s in swings]
     htf_breaks = detect_structure_breaks(htf_df, swings, cfg)
 
     swings_by_conf: dict[int, list[SwingPoint]] = {}
@@ -47,6 +38,7 @@ def compute_htf_bias_series(
     for b in htf_breaks:
         breaks_by_bar.setdefault(b.break_bar_idx, []).append(b)
 
+    opens_arr = htf_df["open"].to_numpy(dtype=float)
     highs_arr = htf_df["high"].to_numpy(dtype=float)
     lows_arr = htf_df["low"].to_numpy(dtype=float)
     closes_arr = htf_df["close"].to_numpy(dtype=float)
@@ -75,7 +67,6 @@ def compute_htf_bias_series(
         hi = float(highs_arr[h])
         lo = float(lows_arr[h])
 
-        # Check Method 4 (Direct HTF SMC setup) invalidation or completion if active
         if active_htf_smc_state is not None:
             if active_htf_smc_state.direction == Direction.LONG:
                 if (
@@ -96,16 +87,24 @@ def compute_htf_bias_series(
                 ):
                     active_htf_smc_state = None
 
-        # Check if a fresh Method 4 HTF POI got tapped at bar `h`
         if active_htf_smc_state is None and recent_breaks:
             for brk in reversed(recent_breaks):
                 if h - brk.break_bar_idx > 40:
                     continue
-                idm = detect_inducement_for_break(htf_df, brk, h, cfg, max_wait_bars=20)
+                idm = detect_inducement_for_break(
+                    htf_df, brk, h, cfg, max_wait_bars=20,
+                    highs=highs_arr, lows=lows_arr, timestamps=timestamps,
+                )
                 if idm is None or idm.confirmed_bar_idx >= h:
                     continue
-                cands = find_candidate_pois(htf_df, brk, swings, atr, htf_timeframe, cfg)
-                sel, _ = apply_four_rules_poi_selection(htf_df, cands, brk, idm, cfg)
+                cands = find_candidate_pois(
+                    htf_df, brk, swings, atr, htf_timeframe, cfg,
+                    opens=opens_arr, highs=highs_arr, lows=lows_arr, closes=closes_arr,
+                    timestamps=timestamps, swing_conf_idxs=swing_conf_idxs,
+                )
+                sel, _ = apply_four_rules_poi_selection(
+                    htf_df, cands, brk, idm, cfg, highs=highs_arr, lows=lows_arr
+                )
                 if sel is None:
                     continue
                 tapped = (
@@ -142,7 +141,6 @@ def compute_htf_bias_series(
             states.append(st)
             continue
 
-        # Methods 1–3 require at least 2 confirmed HTF highs and 2 confirmed HTF lows
         if len(conf_highs) < 2 or len(conf_lows) < 2:
             states.append(BiasState(direction=Direction.NEUTRAL, method=BiasMethod.NONE, htf_timeframe=htf_timeframe))
             continue
@@ -150,14 +148,12 @@ def compute_htf_bias_series(
         h1, h2 = conf_highs[-2], conf_highs[-1]
         l1, l2 = conf_lows[-2], conf_lows[-1]
 
-        # Check Method 3: Ranging S/R (both highs & lows horizontally bounded within 0.85 * HTF ATR)
         is_range = abs(h2.price - h1.price) <= 0.85 * a and abs(l2.price - l1.price) <= 0.85 * a
         if is_range and (max(h1.price, h2.price) - min(l1.price, l2.price)) >= 1.5 * a:
             r_high = max(h1.price, h2.price)
             r_low = min(l1.price, l2.price)
             mid = 0.5 * (r_high + r_low)
             if c <= mid:
-                # Near support -> bullish range bias targeting resistance
                 zone_hi = r_low + 0.6 * a
                 states.append(
                     BiasState(
@@ -173,7 +169,6 @@ def compute_htf_bias_series(
                     )
                 )
             else:
-                # Near resistance -> bearish range bias targeting support
                 zone_lo = r_high - 0.6 * a
                 states.append(
                     BiasState(
@@ -190,14 +185,12 @@ def compute_htf_bias_series(
                 )
             continue
 
-        # Method 1: Uptrend (HH + HL, or unbroken close above last HL after HH)
         if h2.price > h1.price and l2.price > l1.price and c > l2.price:
             recent_lows = conf_lows[-3:]
             slope, _ = _fit_trendline_r2(
                 np.array([s.bar_idx for s in recent_lows], dtype=float),
                 np.array([s.price for s in recent_lows], dtype=float),
             )
-            # Project ascending wick trendline to bar `h` for pullback zone confluence
             tl_proj = l2.price + max(0.0, slope) * (h - l2.bar_idx)
             zone_lo = min(l2.price, tl_proj) - 0.35 * a
             zone_hi = max(l2.price, tl_proj) + 0.65 * a
@@ -218,7 +211,6 @@ def compute_htf_bias_series(
             )
             continue
 
-        # Method 2: Downtrend (LH + LL, and unbroken close below last LH)
         if h2.price < h1.price and l2.price < l1.price and c < h2.price:
             recent_highs = conf_highs[-3:]
             slope, _ = _fit_trendline_r2(
@@ -245,7 +237,6 @@ def compute_htf_bias_series(
             )
             continue
 
-        # Fallback: check most recent HTF structural break direction if swings are transitional
         if h2.price > h1.price and c > l2.price:
             states.append(
                 BiasState(

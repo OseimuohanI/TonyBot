@@ -1,4 +1,4 @@
-"""Main deterministic Tony Iyke SMC Strategy Engine (strictly zero-lookahead)."""
+"""Main deterministic Tony Iyke SMC Strategy Engine (strictly zero-lookahead, O(N) fast)."""
 
 from __future__ import annotations
 
@@ -29,11 +29,7 @@ from src.types import (
 
 
 class TonyIykeEngine:
-    """Strictly causal Tony Iyke multi-timeframe SMC setup generator.
-
-    Produces every candidate `TradeSetup` causally at the exact bar `created_bar_idx`
-    when Inducement + 4-Rule POI selection complete, aligned with HTF (4H/1D) directional bias.
-    """
+    """Strictly causal Tony Iyke multi-timeframe SMC setup generator."""
 
     def __init__(self, cfg: StrategyConfig) -> None:
         self.cfg = cfg
@@ -48,12 +44,7 @@ class TonyIykeEngine:
         require_htf_bias: bool = True,
         min_rr_floor: float = 1.5,
     ) -> list[TradeSetup]:
-        """Run the deterministic strategy strictly bar-by-bar over `ltf_df`.
-
-        Zero-lookahead invariant:
-        Every setup emitted with `created_bar_idx == t` depends ONLY on
-        `ltf_df.iloc[:t+1]` and closed `htf_df` bars with `htf.timestamp <= ltf.timestamp[t]`.
-        """
+        """Run the deterministic strategy strictly bar-by-bar over `ltf_df` in O(N log N)."""
         n = len(ltf_df)
         if n < 20:
             return []
@@ -61,9 +52,9 @@ class TonyIykeEngine:
         ltf_atr = compute_atr(ltf_df, period=14)
         ltf_atr_pct = compute_atr_percentile(ltf_atr, window=min(500, max(50, n)))
         ltf_swings = detect_causal_swings(ltf_df, ltf_atr, self.cfg)
+        swing_conf_idxs = [s.confirmed_idx for s in ltf_swings]
         ltf_breaks = detect_structure_breaks(ltf_df, ltf_swings, self.cfg)
 
-        # Compute causal HTF bias series and backward-aligned mapping to LTF bars
         htf_states: list[BiasState] = []
         htf_idx_map: Optional[np.ndarray] = None
         if htf_df is not None and len(htf_df) > 0:
@@ -74,29 +65,29 @@ class TonyIykeEngine:
         for b in ltf_breaks:
             breaks_by_bar.setdefault(b.break_bar_idx, []).append(b)
 
+        # Pre-extract all arrays ONCE (eliminates O(N^2) DataFrame conversions inside bar loop!)
         timestamps = ltf_df["timestamp"].tolist()
+        opens = ltf_df["open"].to_numpy(dtype=float)
         highs = ltf_df["high"].to_numpy(dtype=float)
         lows = ltf_df["low"].to_numpy(dtype=float)
+        closes = ltf_df["close"].to_numpy(dtype=float)
         spreads = ltf_df["spread"].to_numpy(dtype=float)
 
-        # Active breaks waiting for Inducement confirmation (deduplicated per break)
         waiting_breaks: list[StructureBreak] = []
         resolved_break_ids: set[tuple[int, Direction]] = set()
         setups: list[TradeSetup] = []
         setup_counter = 0
 
-        # Track whether LTF MSS has confirmed the current HTF cycle
         confirmed_cycle_direction = Direction.NEUTRAL
         confirmed_cycle_target: Optional[float] = None
+        empty_bias = BiasState(direction=Direction.NEUTRAL, htf_timeframe=htf_timeframe)
 
         for i in range(n):
-            # 1. Fetch strictly closed HTF bias at bar `i`
             if htf_idx_map is not None and htf_idx_map[i] >= 0:
                 bias = htf_states[int(htf_idx_map[i])]
             else:
-                bias = BiasState(direction=Direction.NEUTRAL, htf_timeframe=htf_timeframe)
+                bias = empty_bias
 
-            # Reset LTF confirmation latch if HTF cycle target was swept or bias flipped
             if confirmed_cycle_direction != Direction.NEUTRAL:
                 if bias.direction != confirmed_cycle_direction:
                     confirmed_cycle_direction = Direction.NEUTRAL
@@ -109,29 +100,29 @@ class TonyIykeEngine:
                         confirmed_cycle_direction = Direction.NEUTRAL
                         confirmed_cycle_target = None
 
-            # 2. Register any new MSS / Double BOS that closed at bar `i`
             if i in breaks_by_bar:
                 for brk in breaks_by_bar[i]:
-                    # LTF MSS in HTF bias direction confirms the HTF cycle (Class 4 00:21:20)
                     if brk.break_type == BreakType.MSS and brk.direction == bias.direction:
                         confirmed_cycle_direction = bias.direction
                         confirmed_cycle_target = bias.cycle_target
                     waiting_breaks.append(brk)
 
-            # Prune stale waiting breaks older than 32 bars
-            waiting_breaks = [b for b in waiting_breaks if (i - b.break_bar_idx) <= 32]
+            if not waiting_breaks:
+                continue
 
-            # 3. Check if any waiting break confirmed Inducement AT bar `i`
-            for brk in list(waiting_breaks):
+            # Immediately drop resolved or stale (>32 bars) breaks
+            waiting_breaks = [
+                b
+                for b in waiting_breaks
+                if (i - b.break_bar_idx) <= 32 and (b.break_bar_idx, b.direction) not in resolved_break_ids
+            ]
+
+            for brk in waiting_breaks:
                 brk_key = (brk.break_bar_idx, brk.direction)
-                if brk_key in resolved_break_ids:
-                    continue
 
-                # HTF directional bias filter: trade strictly in line with 4H/1D bias
                 if require_htf_bias:
                     if bias.direction == Direction.NEUTRAL or brk.direction != bias.direction:
                         continue
-                    # Continuation DBOS requires confirmed cycle or HTF zone tap; MSS can confirm fresh cycle
                     if (
                         brk.break_type == BreakType.DOUBLE_BOS
                         and confirmed_cycle_direction != bias.direction
@@ -139,34 +130,35 @@ class TonyIykeEngine:
                     ):
                         continue
 
-                idm = detect_inducement_for_break(ltf_df, brk, max_bar_idx=i, cfg=self.cfg)
+                idm = detect_inducement_for_break(
+                    ltf_df, brk, max_bar_idx=i, cfg=self.cfg,
+                    highs=highs, lows=lows, timestamps=timestamps,
+                )
                 if idm is None or idm.confirmed_bar_idx != i:
                     continue
 
-                # Mark break processed so it emits at most 1 setup at its exact IDM confirmation bar
                 resolved_break_ids.add(brk_key)
 
-                # Class 3 "Don't be liquidity" check: block setups opposing an active unswept TLL
-                if self.cfg.forbid_countertrend_inside_liquidity:
+                if self.cfg.forbid_countertrend_inside_liquidity and bias.direction != brk.direction:
                     opp_dir = Direction.SHORT if brk.direction == Direction.LONG else Direction.LONG
                     opp_tll = detect_trendline_liquidity(
-                        ltf_swings, opp_dir, eval_bar_idx=i, entry_price=float(ltf_df["close"].iloc[i])
+                        ltf_swings, opp_dir, eval_bar_idx=i, entry_price=float(closes[i]),
+                        swing_conf_idxs=swing_conf_idxs,
                     )
-                    # If an opposing TLL exists and price is reversing *against* HTF bias, skip
-                    if opp_tll is not None and bias.direction != brk.direction:
+                    if opp_tll is not None:
                         continue
 
-                # Rule 1–4 POI Selection
                 candidates = find_candidate_pois(
-                    ltf_df, brk, ltf_swings, ltf_atr, ltf_timeframe, self.cfg
+                    ltf_df, brk, ltf_swings, ltf_atr, ltf_timeframe, self.cfg,
+                    opens=opens, highs=highs, lows=lows, closes=closes,
+                    timestamps=timestamps, swing_conf_idxs=swing_conf_idxs,
                 )
                 selected_poi, disqualified_pois = apply_four_rules_poi_selection(
-                    ltf_df, candidates, brk, idm, self.cfg
+                    ltf_df, candidates, brk, idm, self.cfg, highs=highs, lows=lows
                 )
                 if selected_poi is None:
                     continue
 
-                # Structural tight SL behind POI distal edge + small calibrated ATR/spread buffer
                 a_i = max(float(ltf_atr[i]), 1e-12)
                 spr_i = float(spreads[i])
                 sl_buffer = self.cfg.sl_buffer_atr_mult * a_i + spr_i
@@ -181,7 +173,6 @@ class TonyIykeEngine:
                     if sl_price <= entry_price:
                         continue
 
-                # Class 3 4-Type Liquidity TP Target
                 liq_target = select_take_profit_target(
                     df=ltf_df,
                     swings=ltf_swings,
@@ -194,6 +185,9 @@ class TonyIykeEngine:
                     atr=a_i,
                     cfg=self.cfg,
                     min_rr_floor=min_rr_floor,
+                    highs=highs,
+                    lows=lows,
+                    swing_conf_idxs=swing_conf_idxs,
                 )
                 if liq_target is None:
                     continue
@@ -209,12 +203,12 @@ class TonyIykeEngine:
                 if planned_rr < min_rr_floor:
                     continue
 
-                # Capture causal discretionary metrics for Phase 3 ML meta-labeling
                 impulsiveness = compute_approach_impulsiveness(
-                    ltf_df, brk.origin_bar_idx, i, a_i
+                    ltf_df, brk.origin_bar_idx, i, a_i, highs=highs, lows=lows, closes=closes
                 )
                 tll_info = detect_trendline_liquidity(
-                    ltf_swings, brk.direction, eval_bar_idx=i, entry_price=entry_price
+                    ltf_swings, brk.direction, eval_bar_idx=i, entry_price=entry_price,
+                    swing_conf_idxs=swing_conf_idxs,
                 )
 
                 setup_counter += 1

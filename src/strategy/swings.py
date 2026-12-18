@@ -39,13 +39,13 @@ def compute_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
 
 
 def compute_atr_percentile(atr: np.ndarray, window: int = 500) -> np.ndarray:
-    """Strictly causal rolling percentile rank of ATR in [0.0, 1.0]."""
+    """Strictly causal rolling percentile rank of ATR in [0.0, 1.0] (C-accelerated)."""
     n = len(atr)
-    pct = np.full(n, 0.5, dtype=float)
-    for i in range(1, n):
-        start = max(0, i - window + 1)
-        hist = atr[start : i + 1]
-        pct[i] = float(np.mean(hist <= atr[i]))
+    if n == 0:
+        return np.array([], dtype=float)
+    s = pd.Series(atr, dtype=float)
+    pct = s.rolling(window=window, min_periods=1).rank(pct=True).to_numpy(dtype=float, copy=True)
+    pct[0] = 0.5
     return pct
 
 
@@ -71,14 +71,9 @@ def detect_news_spike_masks(
     atr: np.ndarray,
     cfg: StrategyConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Causal detector for anomalous single-candle news/manipulation wicks (c3_01, c4_07).
+    """Vectorized causal detector for anomalous single-candle news/manipulation wicks (c3_01, c4_07).
 
-    Returns (upper_spike_mask, lower_spike_mask) of booleans aligned to df.
-    A wick is flagged as an anomalous spike only when:
-      1. Wick length exceeds `news_wick_atr_threshold * ATR(14)`
-      2. Wick is >= 2.2x candle body (sharp spike-and-reject shape)
-      3. Candle fails to close beyond recent local structure (no real displacement).
-    Strictly causal: only uses bars `<= i`.
+    Strictly causal: bar `i` only uses bars `<= i`.
     """
     n = len(df)
     upper_mask = np.zeros(n, dtype=bool)
@@ -92,22 +87,20 @@ def detect_news_spike_masks(
     closes = df["close"].to_numpy(dtype=float)
     thr = cfg.news_wick_atr_threshold
 
-    for i in range(4, n):
-        a = max(atr[i - 1], 1e-12)
-        body = abs(closes[i] - opens[i])
-        body_top = max(opens[i], closes[i])
-        body_bot = min(opens[i], closes[i])
-        upper_wick = highs[i] - body_top
-        lower_wick = body_bot - lows[i]
+    body = np.abs(closes - opens)
+    body_top = np.maximum(opens, closes)
+    body_bot = np.minimum(opens, closes)
+    upper_wick = highs - body_top
+    lower_wick = body_bot - lows
 
-        recent_high = float(np.max(highs[max(0, i - 6) : i]))
-        recent_low = float(np.min(lows[max(0, i - 6) : i]))
+    prev_atr = np.maximum(np.roll(atr, 1), 1e-12)
+    recent_high = pd.Series(highs).shift(1).rolling(6, min_periods=1).max().to_numpy(dtype=float)
+    recent_low = pd.Series(lows).shift(1).rolling(6, min_periods=1).min().to_numpy(dtype=float)
 
-        if upper_wick > thr * a and upper_wick >= 2.2 * max(body, 1e-12) and closes[i] <= recent_high:
-            upper_mask[i] = True
-        if lower_wick > thr * a and lower_wick >= 2.2 * max(body, 1e-12) and closes[i] >= recent_low:
-            lower_mask[i] = True
-
+    valid = np.arange(n) >= 4
+    body_safe = np.maximum(body, 1e-12)
+    upper_mask = valid & (upper_wick > thr * prev_atr) & (upper_wick >= 2.2 * body_safe) & (closes <= recent_high)
+    lower_mask = valid & (lower_wick > thr * prev_atr) & (lower_wick >= 2.2 * body_safe) & (closes >= recent_low)
     return upper_mask, lower_mask
 
 
@@ -118,12 +111,9 @@ def detect_causal_swings(
     left_bars: int | None = None,
     right_bars: int | None = None,
 ) -> list[SwingPoint]:
-    """Detect fractal swing highs & lows with strict zero-lookahead confirmation timestamps.
+    """Vectorized fractal swing highs & lows with strict zero-lookahead confirmation timestamps.
 
     A pivot at index `k` is ONLY confirmed at `confirmed_idx = k + R`.
-    Anchors on regular wick tips (visually verified c1_01..c4_07), while tagging
-    anomalous news-manipulation wicks (`is_news_spike=True`) so downstream MSS &
-    trendline detectors exclude them.
     """
     L = cfg.swing_left_bars if left_bars is None else left_bars
     R = cfg.swing_right_bars if right_bars is None else right_bars
@@ -138,40 +128,50 @@ def detect_causal_swings(
     timestamps = df["timestamp"].tolist()
     upper_spikes, lower_spikes = detect_news_spike_masks(df, atr, cfg)
 
+    # Vectorized left/right neighbor comparisons (O(n*(L+R)) in C instead of Python loops)
+    ks = np.arange(L, n - R)
+    is_sh = np.ones(len(ks), dtype=bool)
+    is_sl = np.ones(len(ks), dtype=bool)
+    hk = highs[ks]
+    lk = lows[ks]
+
+    for off in range(1, L + 1):
+        is_sh &= highs[ks - off] < hk
+        is_sl &= lows[ks - off] > lk
+    for off in range(1, R + 1):
+        is_sh &= highs[ks + off] <= hk
+        is_sl &= lows[ks + off] >= lk
+
+    sh_indices = ks[is_sh]
+    sl_indices = ks[is_sl]
+
     swings: list[SwingPoint] = []
-    for k in range(L, n - R):
-        confirmed_idx = k + R
-        win_highs = highs[k - L : k + R + 1]
-        win_lows = lows[k - L : k + R + 1]
-
-        # Strict tie-breaking: left side strictly < peak (or <= on right) prevents double peaks
-        is_sh = highs[k] == np.max(win_highs) and np.all(highs[k - L : k] < highs[k])
-        is_sl = lows[k] == np.min(win_lows) and np.all(lows[k - L : k] > lows[k])
-
-        if is_sh:
-            swings.append(
-                SwingPoint(
-                    bar_idx=k,
-                    confirmed_idx=confirmed_idx,
-                    timestamp=timestamps[k],
-                    price=float(highs[k]),
-                    kind="HIGH",
-                    body_price=float(max(opens[k], closes[k])),
-                    is_news_spike=bool(upper_spikes[k]),
-                )
+    for k in sh_indices:
+        ki = int(k)
+        swings.append(
+            SwingPoint(
+                bar_idx=ki,
+                confirmed_idx=ki + R,
+                timestamp=timestamps[ki],
+                price=float(highs[ki]),
+                kind="HIGH",
+                body_price=float(max(opens[ki], closes[ki])),
+                is_news_spike=bool(upper_spikes[ki]),
             )
-        if is_sl:
-            swings.append(
-                SwingPoint(
-                    bar_idx=k,
-                    confirmed_idx=confirmed_idx,
-                    timestamp=timestamps[k],
-                    price=float(lows[k]),
-                    kind="LOW",
-                    body_price=float(min(opens[k], closes[k])),
-                    is_news_spike=bool(lower_spikes[k]),
-                )
+        )
+    for k in sl_indices:
+        ki = int(k)
+        swings.append(
+            SwingPoint(
+                bar_idx=ki,
+                confirmed_idx=ki + R,
+                timestamp=timestamps[ki],
+                price=float(lows[ki]),
+                kind="LOW",
+                body_price=float(min(opens[ki], closes[ki])),
+                is_news_spike=bool(lower_spikes[ki]),
             )
+        )
 
     swings.sort(key=lambda s: (s.confirmed_idx, s.bar_idx))
     return swings
