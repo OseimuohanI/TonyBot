@@ -6,7 +6,7 @@
 
 timeframes:
   htf_bias: ["4H", "1D"]                      # Strictly 4H and 1D per Class 4
-  ltf_execution: ["30m", "45m", "1H", "2H"]   # Class 1 00:40:32 working range; Phase 3 OOS proved 15m loses to spread/noise while 30m-1H are profitable
+  ltf_execution: ["1H", "30m"]                # Phase 3 OOS top performers (1H PF=2.47, 30m PF=1.17; 45m/2H/15m optional)
   default_ltf: "1H"
   volatility_ltf_map:
     high_atr_percentile: 0.70                 # >= 70th pct rolling ATR -> prefer 30m / 45m
@@ -67,6 +67,6 @@ exits:
   forbid_countertrend_inside_liquidity: true  # Class 3: ignore opposing internal POIs until DOL is cleared
 
 ml_filter:
-  enabled: false                              # False in Phase 2 (Rules-Only baseline); True in Phase 3+
-  model_path: ""                              # Versioned exported model bundle from Colab
-  min_probability_threshold: 0.55             # [TUNE] Calibrated strictly out-of-sample on Colab
+  enabled: true                               # Phase 3 exported ensemble_gbdt (PF 1.31 OOS overall, 2.47 on 1H)
+  model_path: "models/v1"                     # Local gitignored bundle synced from /MyDrive/tony_iyke_bot/models/v1/
+  min_probability_threshold: 0.0              # Threshold loaded directly from models/v1/model_meta.json

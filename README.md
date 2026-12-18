@@ -18,8 +18,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full system blueprint
 - [x] **Phase 0:** Architecture & process alignment
 - [x] **Phase 1:** Strategy formalization (visual `.mp4` frame audit + targeted Colab Whisper Q&A cleanup + frozen `docs/strategy_spec.md` v1.0)
 - [x] **Phase 2:** Structural engine, realistic bid/ask backtester, zero-lookahead tests & visual parity audit (`1,062` 3-yr trades verified)
-- [x] **Phase 3:** Quant fundamentals feature engineering & Purged Walk-Forward ML training on Google Colab (`03_features_and_walkforward_ml.ipynb`, `04_stress_test_and_export.ipynb` — ready to run on Colab GPU)
-- [ ] **Phase 4:** MT5 Demo forward-test (minimum 2-week validation gate before live capital)
+- [x] **Phase 3:** Quant fundamentals feature engineering & Purged Walk-Forward ML training on Google Colab (`ensemble_gbdt_ev`: **`+104.1R`, PF `1.31` OOS**; **`1H` PF `2.47`**, survived `2.0x` spread stress & 1,000-path Monte Carlo; exported to `models/v1/`)
+- [x] **Phase 4:** MT5 Demo execution bot (`Paper`, `MetaApi` for macOS, `MT5Native` for Windows VPS), persistent watchlist state, trade journal, visual snapshots, and Telegram alerts — ready for 2-week MT5 Demo gate ([`docs/phase4_demo_guide.md`](docs/phase4_demo_guide.md))
 
 ## One-Click Colab Notebooks
 - **Notebook 01 (Phase 1 Whisper Q&A Cleanup):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/01_whisper_qa_cleanup.ipynb)

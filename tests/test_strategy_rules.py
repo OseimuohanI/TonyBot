@@ -47,7 +47,7 @@ def test_configs_load_cleanly() -> None:
     assert instruments["XAUUSD"].enabled is True
     assert instruments["GBPJPY"].enabled is True
     assert instruments["GBPUSD"].enabled is True
-    assert risk.risk_per_trade_pct == 0.75
+    assert risk.risk_per_trade_pct == 0.50
     assert risk.max_daily_loss_pct == 3.0
     assert strat.bb_marking_mode == "body_only"
     assert strat.ob_allow_three_candle_engulfing is True

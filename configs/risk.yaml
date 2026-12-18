@@ -7,7 +7,7 @@
 
 risk:
   # Percent of current account equity risked per trade (sized from Entry-to-SL distance)
-  risk_per_trade_pct: 0.75        # Suggested range: 0.5 - 1.0 (e.g., 0.5 for prop firms)
+  risk_per_trade_pct: 0.50        # Calibrated from Phase 3 Monte Carlo (0.50% keeps 1H DD ~4.5-6.7%, safely under 9% halt)
 
   # Hard loss kill-switches (bot stops opening new trades automatically if hit)
   max_daily_loss_pct: 3.0         # Resets at daily broker rollover (UTC)
