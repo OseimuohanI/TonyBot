@@ -514,8 +514,85 @@ class TonyIykeBotRunner:
 
         return actions
 
+    def _manage_open_positions_breakeven(self) -> list[dict[str, Any]]:
+        """Move stop-loss to entry + lock_in_r once an open trade hits trigger_r_multiple."""
+        be_cfg = self.risk_cfg.breakeven
+        if not be_cfg.enabled:
+            return []
+
+        actions: list[dict[str, Any]] = []
+        quotes_cache: dict[str, Any] = {}
+        for pos in self.broker.get_open_positions():
+            if pos.stop_loss <= 0.0 or pos.is_risk_free:
+                continue
+            inst = self.instruments.get(pos.symbol)
+            if inst is None:
+                continue
+
+            risk_dist = abs(pos.open_price - pos.stop_loss)
+            if risk_dist <= 1e-12:
+                continue
+
+            quote = quotes_cache.get(pos.symbol)
+            if quote is None:
+                quote = self.broker.get_live_quote(pos.symbol)
+                quotes_cache[pos.symbol] = quote
+
+            if pos.direction == Direction.LONG:
+                favorable = quote.bid - pos.open_price
+                raw_sl = pos.open_price + be_cfg.lock_in_r * risk_dist
+                valid_side = raw_sl < quote.bid
+            else:
+                favorable = pos.open_price - quote.ask
+                raw_sl = pos.open_price - be_cfg.lock_in_r * risk_dist
+                valid_side = raw_sl > quote.ask
+
+            if favorable < be_cfg.trigger_r_multiple * risk_dist or not valid_side:
+                continue
+
+            tick = max(inst.tick_size, 1e-8)
+            new_sl = round(round(raw_sl / tick) * tick, 6)
+            if self.broker.modify_position_sl(pos.position_id, new_sl):
+                log.info(
+                    "BREAKEVEN MOVED on %s (%s) | SL %.5f -> %.5f (trigger >= %.1fR)",
+                    pos.symbol,
+                    pos.position_id,
+                    pos.stop_loss,
+                    new_sl,
+                    be_cfg.trigger_r_multiple,
+                )
+                self._append_journal(
+                    {
+                        "logged_at_utc": quote.timestamp.isoformat(),
+                        "event": "BREAKEVEN_MOVED",
+                        "setup_key": pos.position_id,
+                        "symbol": pos.symbol,
+                        "direction": pos.direction.value,
+                        "entry_price": round(pos.open_price, 6),
+                        "stop_loss": new_sl,
+                        "take_profit": round(pos.take_profit, 6),
+                        "risk_decision": f"be_trigger_{be_cfg.trigger_r_multiple:.1f}R_lock_{be_cfg.lock_in_r:.2f}R",
+                        "lot_size": pos.lot_size,
+                        "order_id": pos.position_id,
+                    }
+                )
+                actions.append(
+                    {
+                        "event": "BREAKEVEN_MOVED",
+                        "symbol": pos.symbol,
+                        "order_id": pos.position_id,
+                        "new_sl": new_sl,
+                    }
+                )
+                self.notifier.send(
+                    f"*TonyBot Breakeven Locked* (`{pos.symbol}`)\n"
+                    f"{pos.direction.value} position `{pos.position_id}` reached `+{be_cfg.trigger_r_multiple:.1f}R`\n"
+                    f"SL moved to `{new_sl:.5f}` (`+{be_cfg.lock_in_r:.1f}R` locked)"
+                )
+        return actions
+
     def step_once(self) -> dict[str, Any]:
-        """Run one full scan + live-quote watchlist cycle and persist state."""
+        """Run one full scan + breakeven + live-quote watchlist cycle and persist state."""
         self._sync_risk_manager()
         enabled_symbols = [sym for sym, cfg in self.instruments.items() if cfg.enabled]
         new_watch: list[PendingWatchItem] = []
@@ -523,7 +600,8 @@ class TonyIykeBotRunner:
             for tf in self.strat_cfg.ltf_execution:
                 new_watch.extend(self._scan_closed_bars_for_symbol(sym, tf))
 
-        exec_actions = self._process_watchlist_quotes()
+        be_actions = self._manage_open_positions_breakeven()
+        exec_actions = be_actions + self._process_watchlist_quotes()
         self._save_state()
         return {
             "new_watchlist_items": len(new_watch),

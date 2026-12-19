@@ -6,7 +6,7 @@
 
 timeframes:
   htf_bias: ["4H", "1D"]                      # Strictly 4H and 1D per Class 4
-  ltf_execution: ["1H", "30m"]                # Phase 3 OOS top performers (1H PF=2.47, 30m PF=1.17; 45m/2H/15m optional)
+  ltf_execution: ["1H"]                       # Option A: 1H-only (2024-25 PF=2.47, blind 2026 BE+2R PF=1.28-2.41, DD ~5-6%)
   default_ltf: "1H"
   volatility_ltf_map:
     high_atr_percentile: 0.70                 # >= 70th pct rolling ATR -> prefer 30m / 45m

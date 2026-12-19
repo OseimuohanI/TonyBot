@@ -50,7 +50,7 @@ instruments:
     notes: "Featured in Class 3 (4H Ranging Liquidity walkthrough). Enable in Phase 2/3 expansion."
 
   EURUSD:
-    enabled: false
+    enabled: true
     broker_symbol: "EURUSD"
     asset_class: "forex"
     pip_size: 0.0001
@@ -58,4 +58,4 @@ instruments:
     contract_size: 100000.0
     typical_spread_pips: 0.8
     max_allowed_spread_pips: 2.5
-    notes: "Optional liquidity benchmark pair for Phase 3 generalization checks."
+    notes: "Validated blind in Notebook 05 (2026 unseen pair: 1H PF=2.41, +7.60R, MaxDD 2.06%)."

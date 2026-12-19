@@ -33,8 +33,9 @@ risk:
     end_hhmm: "23:15"             # 1h15 after rollover until spreads normalize
     block_weekend_gap_minutes: 60 # Avoid first 60m after Sunday market open
 
-  # Optional breakeven management (disabled by default until backtested in Phase 2/3)
+  # Breakeven management (validated in Notebook 05 Blind 2026 ablation: +2.0R lock +0.1R
+  # flipped Core 1H from -0.41R -> +7.39R, PF 1.28, with the lowest MaxDD across all tested levels)
   breakeven:
-    enabled: false
-    trigger_r_multiple: 2.0       # Move SL to entry + small buffer once price hits +2R
+    enabled: true
+    trigger_r_multiple: 2.0       # Move SL to entry + 0.1R once price hits +2.0R
     lock_in_r: 0.1
