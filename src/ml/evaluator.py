@@ -145,25 +145,46 @@ def load_model_bundle(bundle_dir: str | Path) -> tuple[Any, dict[str, Any]]:
     return estimator, meta
 
 
+def score_features_batch(
+    estimator: Any,
+    meta: dict[str, Any],
+    feat_df: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized batch scoring of causal feature rows against an exported model bundle.
+
+    Returns `(accepted_bool_arr, raw_pred_arr, expectancy_score_arr)`.
+    """
+    from src.ml.walkforward import compute_expectancy_score
+
+    if len(feat_df) == 0:
+        return np.array([], dtype=bool), np.array([], dtype=float), np.array([], dtype=float)
+
+    cols = meta["feature_cols"]
+    X = feat_df[cols].replace([np.inf, -np.inf], np.nan).to_numpy(dtype=float)
+    is_reg = bool(meta.get("is_regressor", False))
+    raw = (
+        np.asarray(estimator.predict(X), dtype=float)
+        if is_reg
+        else np.asarray(estimator.predict_proba(X)[:, 1], dtype=float)
+    )
+    planned_rr = feat_df["planned_rr"].to_numpy(dtype=float)
+    scores = (
+        compute_expectancy_score(raw, planned_rr, is_regressor=is_reg)
+        if meta.get("use_expectancy_ranking", True)
+        else raw
+    )
+    accepted = scores >= float(meta["threshold"])
+    return accepted, raw, scores
+
+
 def score_setup_with_bundle(
     estimator: Any,
     meta: dict[str, Any],
     feature_row: pd.DataFrame,
 ) -> tuple[bool, float, float]:
-    """Score a single (or batch) causal feature row against an exported model bundle.
+    """Score a single causal feature row against an exported model bundle.
 
     Returns `(accepted, raw_pred, expectancy_score)`.
     """
-    from src.ml.walkforward import compute_expectancy_score
-
-    cols = meta["feature_cols"]
-    X = feature_row[cols].replace([np.inf, -np.inf], np.nan).to_numpy(dtype=float)
-    is_reg = bool(meta.get("is_regressor", False))
-    raw = float(estimator.predict(X)[0]) if is_reg else float(estimator.predict_proba(X)[0, 1])
-    planned_rr = float(feature_row["planned_rr"].iloc[0])
-    score = (
-        float(compute_expectancy_score(np.array([raw]), np.array([planned_rr]), is_regressor=is_reg)[0])
-        if meta.get("use_expectancy_ranking", True)
-        else raw
-    )
-    return bool(score >= float(meta["threshold"])), raw, score
+    acc, raw, scores = score_features_batch(estimator, meta, feature_row)
+    return bool(acc[0]), float(raw[0]), float(scores[0])

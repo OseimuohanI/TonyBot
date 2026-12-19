@@ -26,3 +26,4 @@ See [`docs/architecture.md`](docs/architecture.md) for the full system blueprint
 - **Notebook 02 (Phase 2 Data Ingest & Visual Parity):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/02_data_and_visual_parity.ipynb)
 - **Notebook 03 (Phase 3 Quant Features & Purged Walk-Forward ML):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/03_features_and_walkforward_ml.ipynb)
 - **Notebook 04 (Phase 3 Stress Test, Monte Carlo & Export):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/04_stress_test_and_export.ipynb)
+- **Notebook 05 (Blind 2026 Final Exam, BE Ablation & NZDCAD/EURUSD):** [Open in Colab](https://colab.research.google.com/github/OseimuohanI/TonyBot/blob/main/notebooks/05_blind_2026_and_ablation.ipynb)
